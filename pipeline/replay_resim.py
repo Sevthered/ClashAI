@@ -1,6 +1,9 @@
 """Human replays re-simulated in RoyaleSim -> corpus records for ``pipeline.dataset``.
 
     python -m pipeline.replay_resim --deck icebow --out scratchpad/gauntlet/ext/corpus_v3/icebow
+
+Records are written gzip-compressed (``replay_<tag>.json.gz``, ~10x smaller; the all-deck corpus is ~16 GB raw) through a
+``.part`` file renamed on completion, so an interrupted run never leaves a truncated record.
     python -m pipeline.replay_resim --deck all --limit 2000 --workers 8 --out <dir>
 
 Source: the IL_Replay dataset (Hugging Face ``A1A2CV3/IL_Replay_1115``: 156,160 top-ladder battles, Nov 2026, RoyaleAPI
@@ -40,6 +43,7 @@ kept per record so the dataset can be filtered or weighted by it.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import multiprocessing as mp
 import sys
@@ -273,13 +277,19 @@ def _work(job: tuple[int, dict, Optional[str], str]) -> tuple[str, Optional[dict
         deck = load_deck(deck_name)
         if not any(deck_matches(d, deck) for d in plan.decks):
             return "not the deck", None
+    done = Path(out) / f"replay_{plan.tag}.json"
+    if done.is_file() or done.with_name(done.name + ".gz").is_file():
+        return "already written", None                      # resume: an earlier run wrote it
     rec = resim(env, plan, side_facts(payload), seed=index)
     if isinstance(rec, str):
         return rec, None
     agr = agreement(rec)
     rec["agreement"] = agr
-    path = Path(out) / f"replay_{rec['tag']}.json"
-    path.write_text(json.dumps(rec, separators=(",", ":")), encoding="utf-8")
+    path = Path(out) / f"replay_{rec['tag']}.json.gz"
+    tmp = path.with_name(path.name + ".part")             # a crash mid-write leaves no truncated record behind
+    with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=6) as fh:
+        json.dump(rec, fh, separators=(",", ":"))
+    tmp.replace(path)
     return "ok", agr
 
 

@@ -103,6 +103,28 @@ def _shift_frame(frames: list, fticks: list, p: int, shift: int, every: int) -> 
     return None if best is None else frames[best]
 
 
+def read_record(path) -> dict:
+    """One corpus record: ``replay_<tag>.json`` or its gzip form ``replay_<tag>.json.gz`` (pipeline.replay_resim
+    writes gzip: a raw all-deck corpus is ~16 GB)."""
+    path = Path(path)
+    if path.suffix == ".gz":
+        import gzip  # noqa: PLC0415
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return json.load(fh)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def corpus_files(corpus: Path) -> list[Path]:
+    """Every record in a corpus folder, plain or gzip, sorted by name (a tag present in both forms is read once)."""
+    seen, out = set(), []
+    for f in sorted(list(Path(corpus).glob("replay_*.json")) + list(Path(corpus).glob("replay_*.json.gz"))):
+        key = f.name.removesuffix(".gz")
+        if key not in seen:
+            seen.add(key)
+            out.append(f)
+    return out
+
+
 def _tag_split(tag: str, val_pct: int) -> int:
     return 1 if (zlib.crc32(tag.encode()) % 100) < val_pct else 0
 
@@ -265,13 +287,13 @@ def build(deck_name: str, corpus: Optional[Path] = None, out: Optional[Path] = N
     deck = load_deck(deck_name)
     corpus = corpus or (CORPUS / deck_name)
     out = out or (deck.data_dir / "pipeline" / "s1_dataset.npz")
-    files = sorted(corpus.glob("replay_*.json"))
+    files = corpus_files(corpus)
     if limit:
         files = files[:limit]
     rows, tags, st = _Rows(), [], {}
     t0 = time.time()
     for i, f in enumerate(files):
-        rec = json.loads(f.read_text(encoding="utf-8"))
+        rec = read_record(f)
         sides = deck_sides(rec, deck)
         if not sides:
             st["no_deck_side"] = st.get("no_deck_side", 0) + 1

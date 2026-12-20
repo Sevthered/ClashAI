@@ -39,7 +39,7 @@ from typing import Any, Optional
 import numpy as np
 
 from . import vocab
-from .dataset import PAST_K, _Rows, _tag_split, build_replay, deck_sides
+from .dataset import PAST_K, _Rows, _tag_split, build_replay, corpus_files, deck_sides, read_record
 from .obs_contract import F, S, Deck, load_deck
 
 REPO = Path(__file__).resolve().parents[1]
@@ -250,7 +250,7 @@ def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_t
     """One replay file -> its rows with card identities as indices into the returned local ``keys`` (-1 = pad)."""
     global _ICEBOW
     try:
-        rec = json.loads(Path(path).read_text(encoding="utf-8"))
+        rec = read_record(path)
         st: dict[str, Any] = {}
         if not rec.get("frames"):
             st["no_frames"] = 1                                  # §5cs.69: play-only replay, no wait rows
@@ -357,12 +357,12 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
     t0 = time.time()
     files, seen = [], set()
     for c in corpora:
-        paths = list(Path(c).glob('replay_*.json'))
+        paths = corpus_files(Path(c))
         if feature_version >= 4:
             paths += list(Path(c).glob('j*/replay_*.json'))
         for f in sorted(paths):
-            if f.name not in seen:                               # the same replay in two corpora is read once
-                seen.add(f.name)
+            if f.name.removesuffix(".gz") not in seen:           # the same replay in two corpora is read once
+                seen.add(f.name.removesuffix(".gz"))
                 files.append(str(f))
     if limit:
         files = files[:limit]
@@ -551,7 +551,7 @@ def replay_memories(path: str, snap: bool = False) -> tuple[str, dict, dict]:
     from . import match_memory as MM
     from .native_recording import tag_native_recording
     from .public_observation import public_frame, recording_observers
-    rec = json.loads(Path(path).read_text(encoding="utf-8"))
+    rec = read_record(path)
     rec = tag_native_recording(rec, {})
     observers = recording_observers(rec)
     own = played_forms(rec)

@@ -150,3 +150,16 @@ def test_deck_matching_uses_base_keys():
     names = ["Tornado", "Tesla", "IceWizard", "Xbow", "Rocket", "Knight", "Log", "Skeletons"]
     assert R.deck_matches(names, deck)
     assert not R.deck_matches(names[:7] + ["Fireball"], deck)
+
+
+def test_gzip_records_round_trip_through_the_corpus_reader(record, tmp_path):
+    import gzip
+    import json
+    (tmp_path / "replay_a.json").write_text(json.dumps({"tag": "a"}), encoding="utf-8")
+    with gzip.open(tmp_path / "replay_b.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(record, fh)
+    with gzip.open(tmp_path / "replay_a.json.gz", "wt", encoding="utf-8") as fh:   # same tag twice: read once
+        json.dump({"tag": "a"}, fh)
+    files = DS.corpus_files(tmp_path)
+    assert [f.name for f in files] == ["replay_a.json", "replay_b.json.gz"]
+    assert DS.read_record(files[1])["tag"] == record["tag"]
