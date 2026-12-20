@@ -1,0 +1,139 @@
+"""Replay re-simulation (pipeline/replay_resim.py) -> corpus records -> pipeline.dataset rows.
+
+    ROYALE_RUNTIME=unpinned-linux python -m pytest -q pipeline/tests/test_replay_resim.py
+
+Needs RoyaleSim + royaleimitate; skips without them (the offline CI lane). A synthetic IL_Replay payload (the
+dataset's own schema) is replayed, and the record must feed ``dataset.build_replay`` unchanged.
+"""
+from __future__ import annotations
+
+import pytest
+
+try:
+    from pipeline.royale_env import RoyaleSelfPlayEnv  # noqa: F401
+    from royaleimitate.replays import match_plan
+except (ImportError, RuntimeError) as _exc:
+    pytest.skip(f"needs the Royale runtime and royaleimitate: {_exc}", allow_module_level=True)
+
+from pipeline import dataset as DS
+from pipeline import replay_resim as R
+from pipeline.obs_contract import load_deck
+
+ICEBOW = ["tornado", "tesla", "ice-wizard", "x-bow", "rocket", "knight", "the-log", "skeletons"]
+HOG = ["hog-rider", "musketeer", "cannon", "ice-golem", "ice-spirit", "skeletons", "fireball", "the-log"]
+
+
+def _event(i, tick, side, card, x, y):
+    return {"source_index": i, "replay_tick_20hz": tick, "side": side, "kind": "play_card", "card_key": card,
+            "coordinates": {"native_world_units": {"x": x, "y": y}}}
+
+
+def _payload(events, *, tower="tower-princess", level=11, crowns=(0, 0)):
+    def player(deck, tag):
+        return {"tag": tag, "deck": [{"card_key": c, "level": level} for c in deck],
+                "tower_card": {"card_key": tower, "level": level},
+                "source_final_tower_hp": {"king": 4824, "princess0": 3052, "princess1": 3052, "total": 10928}}
+    return {"source": {"replay_tag": "0123456789abcdef0123456789abcdef"},
+            "battle": {"team": {"crowns": crowns[0], "players": [player(ICEBOW, "player-1")]},
+                       "opponent": {"crowns": crowns[1], "players": [player(HOG, "player-2")]}},
+            "events": events}
+
+
+# icebow (team, low y) defends at home; hog (opponent, high y) plays in its own half. Card order respects a deal.
+EVENTS = [
+    _event(0, 120, "team", "skeletons", 9000, 8000),
+    _event(1, 160, "opponent", "ice-spirit", 9000, 24000),
+    _event(2, 300, "team", "knight", 4000, 9000),
+    _event(3, 340, "opponent", "musketeer", 14000, 27000),
+    _event(4, 520, "team", "tesla", 9000, 10000),
+]
+
+
+@pytest.fixture(scope="module")
+def env():
+    e = R._make_env()
+    yield e
+    e.close()
+
+
+@pytest.fixture(scope="module")
+def record(env):
+    catalogue = frozenset(c.name for c in env.core.cards())
+    payload = _payload(EVENTS, crowns=(0, 0))
+    plan = match_plan(payload, catalogue)
+    assert not isinstance(plan, str), plan
+    rec = R.resim(env, plan, R.side_facts(payload), seed=0)
+    assert not isinstance(rec, str), rec
+    return rec
+
+
+def test_every_play_is_replayed_at_its_tick_and_side(record):
+    log = record["log"]
+    assert [(e["side"], e["card"], e["tick"]) for e in log] == [
+        (0, "skeletons", 120), (1, "ice_spirit", 160), (0, "knight", 300), (1, "musketeer", 340), (0, "tesla", 520)]
+    assert all(e["tick"] == e["tick_src"] for e in log)          # nothing waited for elixir here
+    for e in log:
+        assert e["accepted"] and len(e["hand_before"]) == 4
+        assert R.vocab.engine_key(next(n for n in e["hand_before"] if R.vocab.engine_key(n) == e["card"])) == e["card"]
+
+
+def test_units_land_where_the_replay_put_them(record, env):
+    # the opponent's Musketeer was played at world (14000, 27000): high y = the opponent's own half, no flip
+    play = next(pf for pf in record["play_frames"] if pf["play_index"] == 3)
+    later = next(fr for fr in record["frames"] if fr["tick"] >= play["tick"] + 40)
+    musk = [e for e in later["entities"] if e[3] == "Musketeer"]
+    assert musk and musk[0][0] == 1 and musk[0][2] > 16000
+
+
+def test_frames_are_regular_and_play_frames_carry_hands(record):
+    ticks = [f["tick"] for f in record["frames"]]
+    assert ticks[0] == 0 and all(b - a == R.RECORD_EVERY for a, b in zip(ticks, ticks[1:]))
+    for pf in record["play_frames"]:
+        assert {p["side"] for p in pf["players"]} == {0, 1}
+        assert all(len(row) == 7 for row in pf["entities"])      # full frames keep `kind`
+    for f in record["frames"]:
+        assert all(len(row) == 6 for row in f["entities"])       # compact frames do not
+        assert "players" not in f
+
+
+def test_record_feeds_the_dataset_builder(record):
+    deck = load_deck("icebow")
+    assert DS.deck_sides(record, deck) == [0]
+    rows, stats = DS._Rows(), {}
+    DS.build_replay(record, deck, rows, 0, stats=stats)
+    arrs = rows.arrays()
+    assert stats.get("play_rows") == 3                           # skeletons, knight, tesla
+    assert (arrs["y_gate"] == 1).sum() == 3 and (arrs["y_gate"] == 0).sum() > 0
+    slots = [deck.slot_of(c) for c in ("skeletons", "knight", "tesla")]
+    assert arrs["y_slot"][arrs["y_gate"] == 1].tolist() == slots
+    # my-frame coordinates: the team plays at the bottom, so y in my frame = 1 - world_y / 32000
+    xy = arrs["y_xy"][arrs["y_gate"] == 1]
+    assert abs(float(xy[0][1]) - (1 - 8000 / 32000)) < 1e-6
+
+
+def test_real_levels_and_result_are_kept(record):
+    assert record["levels"]["cards"] == [[11] * 8, [11] * 8]
+    assert record["expected"]["crowns_by_side"] == {"0": 0, "1": 0}
+    agr = R.agreement(record)
+    assert set(agr) == {"crowns_same", "tower_hp_mae", "complete"}
+
+
+def test_unreplayable_matches_say_why(env):
+    catalogue = frozenset(c.name for c in env.core.cards())
+    other_tower = _payload(EVENTS, tower="tower-cannoneer")
+    plan = match_plan(other_tower, catalogue)
+    assert R.resim(env, plan, R.side_facts(other_tower)) == "tower troop is not the Princess"
+    # an unaffordable burst (X-Bow then Rocket, 6 + 6 elixir, one tick apart) waits up to ELIXIR_SLACK ticks for
+    # elixir, then is refused. (Ticks 100+: the engine refuses any play in the first ticks as TOO_EARLY.)
+    broke = _payload([_event(0, 100, "team", "x-bow", 9000, 12000), _event(1, 101, "team", "rocket", 9000, 26000),
+                      _event(2, 102, "team", "tornado", 9000, 20000)])
+    plan = match_plan(broke, catalogue)
+    assert not isinstance(plan, str)
+    assert R.resim(env, plan, R.side_facts(broke)) == "play refused (code 13)"
+
+
+def test_deck_matching_uses_base_keys():
+    deck = load_deck("icebow")
+    names = ["Tornado", "Tesla", "IceWizard", "Xbow", "Rocket", "Knight", "Log", "Skeletons"]
+    assert R.deck_matches(names, deck)
+    assert not R.deck_matches(names[:7] + ["Fireball"], deck)

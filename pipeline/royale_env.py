@@ -805,7 +805,7 @@ class RoyaleSelfPlayEnv(RoyalePoolEnv):
     ``raw()`` is the full two-sided state; each side mirrors it as today: ``from_engine(obs, side, ...)``. Its
     ``next_deck_index`` indexes the CALLER's deck order (``self.decks[side]``)."""
 
-    def reset(self, deck0, deck1, seed: int = 0, tower_troops=None, levels=None, start=None) -> dict:
+    def reset(self, deck0, deck1, seed: int = 0, tower_troops=None, levels=None, start=None, dealt: bool = False) -> dict:
         """``tower_troops`` (opt-in, L74 troops 10-17): [Blue, Red] crown tower troop names (rl_royale.TOWER_TROOPS;
         the engine refuses any other) or None for the Princess; needs the ClashBot RoyaleSim fork
         (Battle.set_tower_troops). None on an env that never fielded one = no engine call (unchanged); a later None
@@ -818,7 +818,10 @@ class RoyaleSelfPlayEnv(RoyalePoolEnv):
         troops, read off a plain reset first; kings full) / elixir_milli: the battle starts mid-match there (an empty
         board; ``scenario_start``). None = the setup unchanged.
         ``start["hand_first"]`` (opt-in, W18 R4): {side: engine card name} -> that card is dealt FIRST (in the starting hand)
-        for that side; the rest of the seeded deal keeps its order. Absent = the deal unchanged."""
+        for that side; the rest of the seeded deal keeps its order. Absent = the deal unchanged.
+        ``dealt`` (opt-in, replay re-simulation 2026-12-20): True = ``deck0`` / ``deck1`` are ALREADY in deal order (the first
+        four are the starting hand, the rest the queue), so no seeded shuffle; ``hand_first`` must then be absent. False (the
+        default) = the seeded shuffle, unchanged."""
         if tower_troops is not None or getattr(self, "_tower_troops", None) is not None:
             self.core._battle.set_tower_troops(*(tower_troops or (None, None)))
             self._tower_troops = tower_troops
@@ -839,8 +842,11 @@ class RoyaleSelfPlayEnv(RoyalePoolEnv):
         self.decks, self.deck_ids, self.seed = decks, deck_ids, int(seed)
         self.side, self.opp, self._mirror = 0, 1, False          # inherited _crowns reads side 0's view
         orders = {s: list(range(8)) for s in (0, 1)}
+        if dealt and ((start or {}).get("hand_first")):
+            raise ValueError("dealt=True fixes the deal; hand_first would reorder it")
         for s in (0, 1):
-            random.Random(f"deal:{self.seed}:{s}").shuffle(orders[s])   # str seed: stable across processes
+            if not dealt:
+                random.Random(f"deal:{self.seed}:{s}").shuffle(orders[s])   # str seed: stable across processes
         for s, name in ((start or {}).get("hand_first") or {}).items():     # W18 R4: that card into the starting hand
             s = int(s)
             i = next(i for i, n in enumerate(decks[s]) if n == str(name).split("@")[0])

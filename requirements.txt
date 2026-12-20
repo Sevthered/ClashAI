@@ -13,3 +13,6 @@ royalegym>=0.1.36,<0.2
 polars>=1.0,<3
 # pipeline/live (screen capture from a real device; imported only by pipeline/live/capture.py).
 av>=19.1,<20
+# pipeline/replay_resim (human replays re-simulated in RoyaleSim): the IL_Replay deal/card mapping and the parquet reader.
+royaleimitate[replays]>=0.2.18,<0.3
+pyarrow>=26,<27
