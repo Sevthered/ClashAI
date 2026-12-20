@@ -14,8 +14,12 @@ import unittest
 import warnings
 
 from pipeline import obs_contract as OC
+import numpy as np
+
 from pipeline.live import control as C
+from pipeline.live import hud as HUD
 from pipeline.live import scrcpy_link as L
+from pipeline.live import smoke as S
 
 
 class WireFormatTests(unittest.TestCase):
@@ -196,6 +200,208 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ctl.tap_frame(0.5, 0.5)
         self.assertEqual(self.sent, [])
+
+
+# ------------------------------------------------------------------------------------------------------
+# HUD reader + smoke test logic, on synthetic frames painted from the profile's own hud spec
+# ------------------------------------------------------------------------------------------------------
+EMPTY_SLOT = (5, 67, 140)          # measured mean of the empty-slot placeholder
+
+
+def _frame(profile, elixir=None, w=590, h=1280, card_shade=90, dividers=True, empty_slots=()):
+    """A stream-sized frame. elixir=None -> a non-match screen (no tray, no bar)."""
+    img = np.full((h, w, 3), 30, np.uint8)
+    if elixir is None:
+        return img
+    hud = profile.raw["hud"]
+    ty = int(round(hud["tray"]["y"] * (h - 1)))
+    img[ty - 3:ty + 4, :] = hud["tray"]["rgb"]
+    b = hud["elixir_bar"]
+    by = int(round(b["y"] * (h - 1)))
+    x0, x1 = int(round(b["scan_x"][0] * w)), int(round(b["scan_x"][1] * w))
+    img[by - 3:by + 4, x0:x1] = b["empty_rgb"]
+    end = int(round((b["start_x"] + elixir * b["per_elixir"]) * w))
+    if end > x0:
+        img[by - 3:by + 4, x0:min(end, x1)] = b["fill_rgb"]
+    if dividers:                                   # dark pip separators inside the fill, as on screen
+        for k in range(1, 10):
+            dx = int(round((b["start_x"] + k * b["per_elixir"]) * w))
+            if x0 < dx < min(end, x1) - 1:
+                img[by - 3:by + 4, dx] = (150, 20, 160)
+    for i, (sx, sy) in enumerate(profile.hand_slots):      # card art stand-in (or the empty placeholder)
+        img[int((sy - 0.04) * h):int((sy + 0.04) * h), int((sx - 0.07) * w):int((sx + 0.07) * w)] = (
+            EMPTY_SLOT if i in empty_slots else card_shade)
+    return img
+
+
+class HudReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.profile = C.load_device("mi9se_1080x2340")
+        cls.reader = HUD.HudReader(cls.profile.raw["hud"])
+
+    def test_reads_elixir_along_the_bar(self):
+        for e in (1.5, 3.5, 6.0, 8.0, 9.4):
+            with self.subTest(elixir=e):
+                r = self.reader.read(_frame(self.profile, e))
+                self.assertTrue(r.in_match)
+                self.assertAlmostEqual(r.elixir, e, delta=0.15)
+
+    def test_full_and_empty_bar(self):
+        self.assertAlmostEqual(self.reader.read(_frame(self.profile, 10.0)).elixir, 10.0, delta=0.15)
+        low = self.reader.read(_frame(self.profile, 0.0))      # under the digits: reads the ~1.2 floor
+        self.assertTrue(low.in_match)
+        self.assertLess(low.elixir, 1.3)
+
+    def test_evolution_badge_over_the_tray_is_still_a_match(self):
+        img = _frame(self.profile, 4.0)
+        h, w = img.shape[:2]
+        ty = int(round(self.profile.raw["hud"]["tray"]["y"] * (h - 1)))
+        img[ty - 3:ty + 4, int(0.42 * w):int(0.62 * w)] = (120, 60, 160)     # the purple evo tab
+        r = self.reader.read(img)
+        self.assertTrue(r.in_match)
+        self.assertAlmostEqual(r.elixir, 4.0, delta=0.15)
+
+    def test_empty_slot(self):
+        img = _frame(self.profile, 5.0, empty_slots=(0,))
+        self.assertTrue(self.reader.slot_empty(img, self.profile.hand_slots[0]))
+        self.assertFalse(self.reader.slot_empty(img, self.profile.hand_slots[1]))
+        for shade in ((119, 111, 117), (101, 116, 147), (165, 74, 100), (212, 149, 67), (160, 124, 96)):
+            with self.subTest(card=shade):                  # measured card means: none reads as empty
+                self.assertFalse(self.reader.slot_empty(_frame(self.profile, 5.0, card_shade=shade),
+                                                        self.profile.hand_slots[0]))
+
+    def test_not_a_match(self):
+        r = self.reader.read(_frame(self.profile, None))
+        self.assertFalse(r.in_match)
+        self.assertIsNone(r.elixir)
+
+    def test_fill_and_empty_colour_families(self):
+        px = np.array([[240, 137, 244], [190, 29, 197], [150, 20, 160], [4, 50, 118], [12, 132, 220], [30, 30, 30]])
+        self.assertEqual(HUD.is_fill(px).tolist(), [True, True, True, False, False, False])
+        self.assertEqual(HUD.is_empty(px).tolist(), [False, False, False, True, False, False])
+
+
+class _Frame:
+    def __init__(self, image):
+        self.image = image
+
+
+class _FakePhone:
+    """FrameSource + Controller stand-in: a play spends 3 elixir, empties the slot for 1 s, then a new card
+    (another shade) arrives. ``empty_until`` keeps slot 0 empty at the start."""
+
+    def __init__(self, profile, warp, elixir_seq, match=True, empty_until=-1.0):
+        self.profile, self.warp = profile, warp
+        self.elixir, self.match, self.shade = elixir_seq, match, 90
+        self.t = 0.0
+        self.empty_until = empty_until
+        self.plays: list[tuple] = []
+        self.play_times: list[float] = []
+
+    def latest(self):
+        e = self.elixir(self.t) if self.match else None
+        if e is not None:                          # each play spends 3; regen continues; capped at 10
+            e = min(10.0, max(0.0, e - 3.0 * len(self.plays)))
+        empty = (0,) if self.t < self.empty_until else ()
+        return _Frame(_frame(self.profile, e, card_shade=self.shade, empty_slots=empty))
+
+    def board_to_frame(self, nx, ny):
+        if not (0 <= nx <= 1 and 0 <= ny <= 1):
+            raise ValueError("off board")
+        return self.warp.board_to_frame(nx, ny)
+
+    def play(self, slot, nx, ny):
+        self.board_to_frame(nx, ny)
+        if self.t < self.empty_until:
+            raise AssertionError("tapped an empty slot")
+        self.plays.append((slot, nx, ny))
+        self.play_times.append(self.t)
+        self.empty_until = self.t + 1.0
+        self.shade = 200 if self.shade == 90 else 90
+        return (1, 2), (3, 4)
+
+    def now(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+
+
+class SmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.profile = C.load_device("mi9se_1080x2340")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            cls.warp = C.device_warp(cls.profile, OC.load_deck("icebow"))
+        cls.reader = HUD.HudReader(cls.profile.raw["hud"])
+
+    def _run(self, phone, **kw):
+        lines: list[str] = []
+        res = S.run_smoke(phone, phone, self.reader, now=phone.now, sleep=phone.sleep, log=lines.append, **kw)
+        return res, lines
+
+    def test_plays_confirm_when_elixir_drops_and_card_changes(self):
+        phone = _FakePhone(self.profile, self.warp, lambda t: 5.0 + t)   # +1 elixir / s
+        res, _ = self._run(phone, plays=3)
+        self.assertTrue(res.ok, res.reason)
+        self.assertEqual(phone.plays, [(0, *S.DEFAULT_AT)] * 3)
+        for p in res.plays:
+            self.assertGreaterEqual(p.elixir_before, 9.0)
+            self.assertTrue(p.elixir_dropped)
+            self.assertGreater(p.card_change, 20.0)
+
+    def test_waits_for_a_card_in_the_slot(self):
+        phone = _FakePhone(self.profile, self.warp, lambda t: 10.0 + t, empty_until=2.0)
+        res, _ = self._run(phone, plays=2)
+        self.assertTrue(res.ok, res.reason)
+        self.assertGreaterEqual(phone.play_times[0], 2.0)
+        self.assertGreaterEqual(phone.play_times[1] - phone.play_times[0], 1.0)
+        self.assertTrue(all(p.slot_emptied for p in res.plays))
+
+    def test_one_elixir_card_confirms_by_the_emptied_slot(self):
+        phone = _FakePhone(self.profile, self.warp, lambda t: 9.0)
+        phone.latest = lambda: _Frame(_frame(self.profile, 9.5, card_shade=phone.shade,
+                                             empty_slots=(0,) if phone.t < phone.empty_until else ()))
+        res, _ = self._run(phone, plays=1)                    # elixir never moves on the bar
+        self.assertTrue(res.ok, res.reason)
+        self.assertFalse(res.plays[0].elixir_dropped)
+        self.assertTrue(res.plays[0].slot_emptied)
+
+    def test_dry_run_never_taps(self):
+        phone = _FakePhone(self.profile, self.warp, lambda t: 10.0)
+        res, _ = self._run(phone, plays=2, dry_run=True)
+        self.assertTrue(res.ok)
+        self.assertEqual(phone.plays, [])
+
+    def test_no_match_means_no_taps(self):
+        phone = _FakePhone(self.profile, self.warp, lambda t: 10.0, match=False)
+        res, _ = self._run(phone, plays=2, start_timeout_s=5.0)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.reason, "no match seen")
+        self.assertEqual(phone.plays, [])
+
+    def test_match_end_stops_before_the_next_play(self):
+        phone = _FakePhone(self.profile, self.warp, lambda t: 10.0 if t < 2.0 else None)
+        res, _ = self._run(phone, plays=3)
+        self.assertFalse(res.ok)
+        self.assertIn("match HUD gone", res.reason)
+        self.assertEqual(len(phone.plays), 1)
+
+    def test_unconfirmed_play_is_reported(self):
+        phone = _FakePhone(self.profile, self.warp, lambda t: 10.0)
+        phone.play = lambda slot, nx, ny: ((0, 0), (0, 0))          # a tap that does nothing
+        res, _ = self._run(phone, plays=1)
+        self.assertFalse(res.ok)
+        self.assertFalse(res.plays[0].elixir_dropped)
+
+    def test_off_board_point_is_refused_before_waiting(self):
+        phone = _FakePhone(self.profile, self.warp, lambda t: 10.0)
+        with self.assertRaises(ValueError):
+            self._run(phone, at=(0.5, 1.2))
+        with self.assertRaises(ValueError):
+            self._run(phone, slot=4)
 
 
 if __name__ == "__main__":

@@ -41,3 +41,21 @@ env:
 hand:
   slots: [[0.3120, 0.9103], [0.5000, 0.9103], [0.6870, 0.9103], [0.8750, 0.9103]]   # left to right
   next: [0.0926, 0.9679]
+
+# In-match HUD colour probes for pipeline/live/hud.py, MEASURED 2026-12-20 on the same frames (full-res
+# RGB): the card tray's top band at y 1990 px is (12,132,220) across x 220-1050 in a match and other
+# colours on the home and Cards screens; the elixir bar's highlight row at y 2285 px (uniform from 2280
+# to 2290; lower rows carry the "Max: 10" label) is fill (240,137,244) or empty (4,50,118); the fill
+# ended at x 886 px with 8 elixir and x 1041 px with 10, so 77.5 px per elixir and the bar's zero at
+# x 266 px (under the drop icon and the elixir digits, which is why the scan starts at x 360 px). The
+# fill/empty colours are classified by family in hud.py (the full bar shimmers); the rgb values below
+# are the reference shades.
+hud:
+  tray: {y: 0.8504, x: [0.19, 0.98], rgb: [12, 132, 220]}
+  elixir_bar:
+    y: 0.9765
+    scan_x: [0.3333, 0.9676]
+    start_x: 0.2463
+    per_elixir: 0.07176
+    fill_rgb: [240, 137, 244]
+    empty_rgb: [4, 50, 118]

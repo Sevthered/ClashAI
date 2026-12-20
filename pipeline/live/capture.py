@@ -39,6 +39,10 @@ class H264Decoder:
     def __init__(self, pixel_format: str = "rgb24"):
         import av  # noqa: PLC0415  -- optional dependency, only for live capture
         self._ctx = av.CodecContext.create("h264", "r")
+        # As the scrcpy client does (AV_CODEC_FLAG_LOW_DELAY): output each frame as soon as it is decoded.
+        # The server sends a frame only on screen change, so a frame held for reordering would stay
+        # stale until the next change.
+        self._ctx.flags |= av.codec.context.Flags.low_delay
         self._av = av
         self._config = b""
         self.pixel_format = pixel_format

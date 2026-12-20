@@ -57,6 +57,8 @@ configs are not used for this.
 ```
 export SCRCPY_SERVER=/path/to/scrcpy-v5.1/scrcpy-server     # default: ~/.local/opt/scrcpy-macos-aarch64-v5.1/
 python -m pipeline.live.probe                                # frame rate, decode time, input latency; no game taps
+python -m pipeline.live.smoke --dry-run                      # in a match you started: read elixir, never tap
+python -m pipeline.live.smoke --plays 3                      # Training Camp: play hand slot 0 in front of the king, check each play
 CLASHAI_LIVE_DEVICE=1 python -m pytest -q pipeline/tests/test_live_device.py   # read-only device check
 ```
 

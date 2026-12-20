@@ -21,7 +21,9 @@ import shutil
 import socket
 import struct
 import subprocess
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Union
@@ -177,6 +179,8 @@ class ScrcpyLink:
         self.port: Optional[int] = None
         self._scid: Optional[int] = None
         self._server: Optional[subprocess.Popen] = None
+        self.server_log: deque[str] = deque(maxlen=200)   # last lines the server printed
+        self._log_thread: Optional[threading.Thread] = None
         self._video: Optional[socket.socket] = None
         self._control: Optional[socket.socket] = None
 
@@ -199,6 +203,11 @@ class ScrcpyLink:
             scid, max_size=self.max_size, video_bit_rate=self.video_bit_rate,
             control=self.control_enabled, max_fps=self.max_fps)
         self._server = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # Drain the server's output for the whole session: an unread pipe fills (~64 KB) and then the
+        # server blocks on its own logging, which stalls video and control mid-match.
+        self._log_thread = threading.Thread(target=self._drain_log, args=(self._server,),
+                                            name="scrcpy-server-log", daemon=True)
+        self._log_thread.start()
         try:
             self._video = self._connect_first()
             if self.control_enabled:
@@ -214,12 +223,24 @@ class ScrcpyLink:
             raise
         return self
 
+    def _drain_log(self, proc: subprocess.Popen) -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, b""):
+                self.server_log.append(line.decode("utf-8", "replace").rstrip())
+        except (OSError, ValueError):
+            pass                                        # closed by close()
+
     def _connect_first(self) -> socket.socket:
         """Forward tunnels accept even before the server listens; the dummy byte says it really did."""
         deadline = time.monotonic() + self.connect_timeout_s
         while time.monotonic() < deadline:
             if self._server is not None and self._server.poll() is not None:
-                log = (self._server.stdout.read() or b"").decode("utf-8", "replace") if self._server.stdout else ""
+                if self._log_thread is not None:
+                    self._log_thread.join(timeout=1)
+                log = "\n".join(self.server_log)
                 raise RuntimeError(f"scrcpy server exited ({self._server.returncode}): {log.strip()}")
             s = socket.create_connection(("127.0.0.1", self.port))
             s.settimeout(1.0)
@@ -248,7 +269,12 @@ class ScrcpyLink:
                     self._server.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     self._server.kill()
+            if self._server.stdout is not None:
+                self._server.stdout.close()
             self._server = None
+        if self._log_thread is not None:
+            self._log_thread.join(timeout=1)
+            self._log_thread = None
         if self._scid is not None:
             # Killing the local `adb shell` does not stop the device-side server: it notices a closed
             # socket only when it next writes a frame, which a static or dark screen may never trigger
