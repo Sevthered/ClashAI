@@ -14,7 +14,8 @@ the state by playing the match again in RoyaleSim and records what ``pipeline.da
 * ``play_frames``  -- the full frame (entities with their 7th ``kind`` column, both players' hand and next) just before
                       each accepted play;
 * ``log``          -- one entry per accepted play: side, tick, card (vocab key), x, y, ``hand_before``;
-* ``final_decks``  -- each side's 8 engine names in deal order (``next`` indexes it);
+* ``final_decks``  -- each side's 8 engine names in deal order (``next`` indexes it), with the loaded form
+                      (``Knight@hero``, ``Tesla@evolution``) that ``dataset_gen`` reads card forms from;
 * ``expected``     -- the REAL result (crowns, final tower HP) for the value head; ``resim`` -- the engine's own result,
                       so how faithfully a match replayed is measurable (``agreement``).
 
@@ -134,6 +135,18 @@ def hand_names(raw: dict, side: int) -> list[Optional[str]]:
     return hand
 
 
+_FORM_SUFFIX = {1: "@evolution", 2: "@hero"}
+
+
+def _decked_names(env, names, side: int) -> list[str]:
+    """Engine names in deal order, each with the form the engine actually LOADED (``Knight@hero``): the spelling
+    ``dataset_gen`` reads card forms from. Base mode, or a form that fell back, keeps the plain name."""
+    loaded = (getattr(env, "loaded_forms", None) or {}).get(side) if getattr(env, "forms_mode", "base") == "deck" else None
+    if not loaded:
+        return list(names)
+    return [n + _FORM_SUFFIX.get(int(f), "") for n, f in zip(names, loaded)]
+
+
 def _tower_hp(raw: dict, side: int) -> dict[str, int]:
     """Final tower HP in the dataset's shape. A destroyed tower may be missing from the engine's list: it counts 0."""
     towers = [t for t in raw["episode"]["crown_towers"] if int(t["side"]) == side]
@@ -205,7 +218,7 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
     st = env.core.state()
     return {
         "tag": plan.tag, "source": "IL_Replay_1115", "record_every": record_every,
-        "final_decks": {str(s): list(plan.decks[s]) for s in (0, 1)},
+        "final_decks": {str(s): _decked_names(env, plan.decks[s], s) for s in (0, 1)},
         "levels": levels,
         "frames": frames, "play_frames": play_frames, "log": log,
         "expected": {"crowns_by_side": {str(s): facts[s]["crowns"] for s in (0, 1)},

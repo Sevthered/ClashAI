@@ -1,0 +1,20 @@
+# X-Bow 3.0 (Classic 1v1): the live target deck chosen 2026-12-20 -- the operator's own account deck, and the X-Bow
+# deck with the most human data in IL_Replay_1115 (2,791 battle sides vs 903 for icebow).
+# Forms are the ladder standard measured in that dataset: 2,766 of 2,791 sides decked Tesla Evolution, Archers
+# Evolution and Knight Hero (RoyaleSim loads all three under forms_mode "deck").
+name: xbow30
+cards:                      # 8 slots, deck order
+  - x_bow
+  - tesla_evo
+  - knight_hero
+  - archers_evo
+  - fireball
+  - skeletons
+  - electro_spirit
+  - the_log
+# Board geometry and the card KB are deck-agnostic here: share icebow's config (sim.board + cards.yaml) and clashrl
+# source. The live device geometry lives in pipeline/live/devices/, not in this config.
+config: icebow/config/config.yaml
+src_dir: icebow/src
+crawl_dir: xbow30/data/royaleapi    # unused: the human data comes from pipeline/replay_resim (IL_Replay)
+data_dir: xbow30/data

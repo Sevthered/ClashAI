@@ -462,7 +462,7 @@ def board_warp(deck: Deck):
 
 _TEAM_SIDE = {"mine": 0, "enemy": 1, "unknown": -1}
 
-_MINE_CLASSES: dict[str, frozenset[str]] = {}
+_MINE_CLASSES: dict[tuple[str, tuple[str, ...]], frozenset[str]] = {}
 
 
 def mine_classes(deck: Deck) -> frozenset[str]:
@@ -477,7 +477,7 @@ def mine_classes(deck: Deck) -> frozenset[str]:
     break it: both only ever produce a class that is already in someone's deck, and a class of mine stays in
     the set. The spawn map is the card DB's own ``spawns.unit`` plus vocab's measured spell-body table.
     """
-    key = str(deck.config)
+    key = (str(deck.config), tuple(deck.cards))      # decks may share a config (xbow30 uses icebow's): key on cards too
     if key not in _MINE_CLASSES:
         src = str(deck.src_dir)
         if src not in sys.path:

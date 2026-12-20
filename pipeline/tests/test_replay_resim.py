@@ -132,6 +132,19 @@ def test_unreplayable_matches_say_why(env):
     assert R.resim(env, plan, R.side_facts(broke)) == "play refused (code 13)"
 
 
+def test_final_decks_carry_the_loaded_forms(env):
+    catalogue = frozenset(c.name for c in env.core.cards())
+    x30 = ["x-bow", "tesla-ev1", "knight-hero", "archers-ev1", "fireball", "skeletons", "electro-spirit", "the-log"]
+    payload = _payload([_event(0, 120, "team", "skeletons", 9000, 8000)])
+    payload["battle"]["team"]["players"][0]["deck"] = [{"card_key": c, "level": 11} for c in x30]
+    plan = match_plan(payload, catalogue)
+    rec = R.resim(env, plan, R.side_facts(payload))
+    assert not isinstance(rec, str), rec
+    mine = rec["final_decks"]["0"]
+    assert {"Tesla@evolution", "Archer@evolution", "Knight@hero"} <= set(mine), mine
+    assert DS.deck_sides(rec, load_deck("xbow30")) == [0]
+
+
 def test_deck_matching_uses_base_keys():
     deck = load_deck("icebow")
     names = ["Tornado", "Tesla", "IceWizard", "Xbow", "Rocket", "Knight", "Log", "Skeletons"]
