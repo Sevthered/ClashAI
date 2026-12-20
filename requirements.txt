@@ -11,3 +11,5 @@ royalegym>=0.1.36,<0.2
 # tools/hf_to_crawl.py (pro-replay parquet -> crawl2 CSVs); imported at module level, so it is required
 # for `python -m unittest tools.tests.test_tools`.
 polars>=1.0,<3
+# pipeline/live (screen capture from a real device; imported only by pipeline/live/capture.py).
+av>=19.1,<20

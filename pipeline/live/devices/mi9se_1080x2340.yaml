@@ -1,0 +1,43 @@
+# Device profile: Xiaomi Mi 9 SE (grus), LineageOS 22.2 / Android 15, 1080 x 2340 portrait, Clash Royale
+# client of 2026-12. Loaded by pipeline/live/control.py:load_device(); the env/sim blocks are in the
+# schema clashrl.actions.BoardWarp reads (see icebow/config/config.yaml), so one warp implementation
+# serves both the decks' recordings and this device.
+#
+# Every value is FRAME-normalised (0..1 across / down the full screen), so it holds for any stream
+# size with the same 1080:2340 aspect (scrcpy max_size=1280 streams 590x1280).
+#
+# MEASURED 2026-12-20 from six full-resolution `adb exec-out screencap` frames of a Training Camp match:
+#   * tile size from a 2-D square-wave fit to the grass checkerboard: 57.3 px across x 46.35 px down,
+#     identical in the enemy half (y 680-900) and our half (y 1100-1300), i.e. NO perspective on this
+#     device -- a plain scale. (The "slope 0.69-0.96" note in the deck configs came from sprite/crown
+#     template anchors on another capture.)
+#   * grid phase from checker parity: board left edge x = 24.0 px (board centred: 540 - 9 * 57.3),
+#     board top y = 262.8 px; the vertical tile offset is fixed by the river centre (y 1004 px, the
+#     bank + water band) and confirmed by drawing all six tower footprints (3x3 princess, 4x4 king),
+#     which land on the tower bases.
+#   * so px = 24.0 + 57.3 * tx, py = 262.8 + 46.35 * ty (tiles from the left wall / the ENEMY back wall).
+# Tower anchors below are FOOTPRINT CENTRES on that grid, not sprite points, so every BoardWarp segment
+# has the same slope and the warp is exactly the affine map above.
+device:
+  name: mi9se
+  width: 1080
+  height: 2340
+
+sim:
+  board:
+    tiles_x: 18
+    tiles_y: 32
+    king_tile: [9.0, 3.0]
+    princess_tile: [3.5, 6.5]
+
+env:
+  my_towers:    [[0.2079, 0.6174], [0.7915, 0.6174], [0.4997, 0.6867]]   # L princess, R princess, king
+  enemy_towers: [[0.2079, 0.2411], [0.7915, 0.2411], [0.4997, 0.1717]]
+  board_edges: {top: 0.1123, river: 0.4292, bottom: 0.7462, left: 0.0222, right: 0.9772}
+  arena_region: [0.0222, 0.1123, 0.9772, 0.7462]   # the same box; only used if the anchors were removed
+
+# In-match HUD, EYEBALLED from the same frames (card art spans about x +-90 px, y 2020-2245 px around
+# these centres, so a tap at the centre has wide margin). Not fitted; refine if a play misses.
+hand:
+  slots: [[0.3120, 0.9103], [0.5000, 0.9103], [0.6870, 0.9103], [0.8750, 0.9103]]   # left to right
+  next: [0.0926, 0.9679]

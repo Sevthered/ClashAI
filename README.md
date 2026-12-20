@@ -12,6 +12,7 @@ Results are in [RESULTS.md](RESULTS.md).
 | :--- | :--------- |
 | `pipeline/` | Observation contract, imitation dataset and model, PPO trainer (`rl_royale.py`), evaluation (`e1_eval.py`), scoring and gates. |
 | `icebow/`, `hogeq/` | Deck configuration, card data and the small `clashrl` helper package. |
+| `pipeline/live/` | Bridge to a real Android device: screen capture and taps over the scrcpy server, device geometry. |
 | `tools/` | Public replay download and dataset helpers. |
 
 ## Simulator
@@ -45,6 +46,19 @@ This is the offline lane CI runs (`.github/workflows/tests.yml`): no GPU, no eng
 torch, a pinned RoyaleSim runtime, or data that is not in this repository skips itself instead of erroring, so the suite
 is green on a clean checkout and reports exactly what it could not exercise. With the full `requirements.txt` installed
 the same command also runs the model and simulator tests.
+
+### Live device
+
+`pipeline/live/` reads the screen of a USB-connected Android phone and sends taps through Genymobile's
+[scrcpy](https://github.com/Genymobile/scrcpy) server, version 5.1, which you install yourself. It needs adb and PyAV
+(`av` in `requirements.txt`). Screen geometry is measured per device and stored in `pipeline/live/devices/`; the deck
+configs are not used for this.
+
+```
+export SCRCPY_SERVER=/path/to/scrcpy-v5.1/scrcpy-server     # default: ~/.local/opt/scrcpy-macos-aarch64-v5.1/
+python -m pipeline.live.probe                                # frame rate, decode time, input latency; no game taps
+CLASHAI_LIVE_DEVICE=1 python -m pytest -q pipeline/tests/test_live_device.py   # read-only device check
+```
 
 ### Training and evaluation
 
