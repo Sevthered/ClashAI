@@ -544,7 +544,9 @@ def main(argv=None) -> int:
                       flush=True)
         train_s = time.time() - te
         ev = evaluate(model, va, grid=a.grid)
-        ev_v3 = evaluate(model, v3, grid=a.grid)
+        # the v3val instrument can be empty (a dataset built without the reference deck's val rows): skip it rather
+        # than crash at the end of the first epoch (eval_gen.evaluate cannot take zero rows)
+        ev_v3 = evaluate(model, v3, grid=a.grid) if len(v3_idx) else {"rows": 0}
         ev.update({"epoch": ep + 1, "train_loss": tot / max(nb, 1),
                    "train_parts": {k: v / max(nb, 1) for k, v in parts_acc.items()}, "train_seconds": round(train_s, 1),
                    "seconds": round(time.time() - t0),
@@ -570,8 +572,8 @@ def main(argv=None) -> int:
              "epochs": a.epochs, "train_rows": int(len(tr_idx)), "seconds": round(time.time() - t0)}
     (a.out_dir / f"final_gen_{tag}.json").write_text(json.dumps(final, indent=1))
     print(json.dumps({"FINAL": tag, "epoch": bestv["epoch"], "val_cell_half": bestv["cell_half_top1"],
-                      "val_card": bestv["card_top1"], "v3val_cell_half": bestv["v3val"]["cell_half_top1"],
-                      "v3val_card": bestv["v3val"]["card_top1"], "v3val_gate_bal": bestv["v3val"]["gate_bal_acc"],
+                      "val_card": bestv["card_top1"], "v3val_cell_half": bestv["v3val"].get("cell_half_top1"),
+                      "v3val_card": bestv["v3val"].get("card_top1"), "v3val_gate_bal": bestv["v3val"].get("gate_bal_acc"),
                       "train_cell_half": ev_tr["cell_half_top1"], "n_params": n_params}))
     return 0
 
