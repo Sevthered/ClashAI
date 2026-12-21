@@ -293,7 +293,7 @@ class LivePolicy:
         ok = (xy[:, 1] >= G.MY_HALF_Y) & (np.hypot(xy[:, 0] - tx, xy[:, 1] - ty) <= r)
         return int(np.argmax(np.where(ok, lg, -np.inf))) if ok.any() else int(np.argmax(lg))
 
-    def decide(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR) -> dict:
+    def decide(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR, barrel=None) -> dict:
         """``reads`` after ``own_fix``; ``opp_elixir`` from ``opp_plays.LiveOppElixir`` (or the prior)."""
         from pipeline import obs_contract as OC
         from pipeline.dataset import _past
@@ -328,10 +328,20 @@ class LivePolicy:
             for c in (G.WIN_ANSWERS_AIR if wth.air else G.WIN_ANSWERS_GROUND):
                 wans[self.slot_of_bab[c]] = True
         my_tesla = any(u.side == 0 and u.bab == "tesla" and u.y * 32 >= G.MY_HALF_Y for u in reads.units)
+        barrel_slot = next((self.slot_of_bab[c] for c in ("the_log", "electro_spirit")
+                            if barrel is not None and allowed[self.slot_of_bab[c]]), None)
         if self.threat_guard and threat is not None and self.siege.should_force(t_now) and (allowed & answer).any():
             d = self.E.live_decide(self.policy, enc, heads, p, allowed & answer, tau=self.tau, stalled=True,
                                    device=self.device)
             rule = "threat"
+        elif barrel_slot is not None:                       # a Goblin Barrel in flight (pipeline.live.barrel)
+            from pipeline.model_v3 import GRID_X, GRID_Y
+            from .barrel import answer_spot
+            card_b = next(k for k, sl in self.slot_of_bab.items() if sl == barrel_slot)
+            bx, by = answer_spot(card_b, barrel)
+            d = {"play": True, "slot": barrel_slot, "why": "barrel",
+                 "cell": int(min(GRID_Y - 1, by / 32 * GRID_Y)) * GRID_X + int(min(GRID_X - 1, bx / 18 * GRID_X))}
+            rule = "barrel"
         elif (self.wincon_guard and wth is not None and not my_tesla and self.wincon.should_force(t_now)
               and (allowed & wans).any()):
             d = self.E.live_decide(self.policy, enc, heads, p, allowed & wans, tau=self.tau, stalled=True,
@@ -357,7 +367,7 @@ class LivePolicy:
         if d["play"] and threat is not None and answer[d["slot"]]:
             self.siege.answered(t_now)
         guarded = None
-        if self.log_guard and d["play"] and d["slot"] == self.slot_of_bab["the_log"]:
+        if self.log_guard and rule != "barrel" and d["play"] and d["slot"] == self.slot_of_bab["the_log"]:
             x0, y0 = cell_xy(d["cell"], self.grid)
             if not log_has_target(reads.units, x0 * 18, y0 * 32, self.flying):
                 guarded = d["cell"]
@@ -375,7 +385,12 @@ class LivePolicy:
             card0 = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
             if rule == "threat" and card0 == "fireball":
                 x, y = threat[0] / 18, threat[1] / 32            # the building itself, not the model's cell
-            if card0 == "the_log" and self.log_guard:
+            if rule == "barrel":
+                from .barrel import answer_spot
+                bx, by = answer_spot(card0, barrel)
+                x, y = bx / 18, by / 32
+                d["barrel"] = barrel.tower
+            elif card0 == "the_log" and self.log_guard:
                 y2 = log_aim_y(reads.units, x * 18, y * 32, self.flying, self.speed) / 32
                 if y2 > y:
                     d["log_aim_from"] = round(y * 32, 2)
@@ -484,6 +499,8 @@ def run_offline(a) -> int:
     perc, pol, towers, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), TowerTracker(), LiveOppElixir()
     pol.lead_s = a.lead_s
     clock = MatchClock()
+    from .barrel import BarrelWatch
+    bw = BarrelWatch() if a.barrel_watch else None
     # record.py frames (frame_<i>_<ms>.png) or --save-frames JPEGs (f_<monotonic ms>.jpg)
     files = sorted(Path(a.frames).glob("frame_*.png")) or sorted(Path(a.frames).glob("f_*.jpg"))
     plays = 0
@@ -498,9 +515,12 @@ def run_offline(a) -> int:
             frac, alive = towers.update(r.tower_hp, now)
             pol.own_fix(r)
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
+            bt = bw.update(r.t_sec, img) if bw is not None else None
             pol.lead(r)
             pol.coast(r, hold=a.coast)
-            d = pol.decide(r, frac, alive, oe)
+            d = pol.decide(r, frac, alive, oe, barrel=bt)
+            if bw is not None and d.get("rule") == "barrel" and d["play"]:
+                bw.answered(r.t_sec)
             plays += int(d["play"])
             if d["play"] and d.get("rule"):
                 print(f"   rule={d['rule']} threat={d.get('threat')}")
@@ -547,6 +567,8 @@ def run_live(a) -> int:
             from .foreground import ForegroundWatch, OFFICIAL_PKG
             from .scrcpy_link import find_adb
             fg = ForegroundWatch(find_adb()).start()
+            from .barrel import BarrelWatch
+            bw = BarrelWatch() if a.barrel_watch else None
             if not fg.official():
                 print(f"foreground app is {fg.pkg!r}, not {OFFICIAL_PKG}: no taps until the official app is in front",
                       flush=True)
@@ -595,6 +617,8 @@ def run_live(a) -> int:
                     pol.done, pol.prev_hand, pol.prev_enemy, pol.last_elixir = [], None, [], None
                     pol.tracks = []
                     pol.siege.reset()
+                    if bw is not None:
+                        bw.reset()
                     pol.wincon.reset()
                     opp.reset()
                     spells.reset()
@@ -607,9 +631,12 @@ def run_live(a) -> int:
                 pol.own_fix(r)
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
                 sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
+                bt = bw.update(r.t_sec, fr.image) if bw is not None else None
                 led = pol.lead(r)                                   # after the counter / spells: they track measured
                 n_held = pol.coast(r, hold=a.coast)
-                d = pol.decide(r, frac, alive, oe)
+                d = pol.decide(r, frac, alive, oe, barrel=bt)
+                if bw is not None and d.get("rule") == "barrel" and d["play"]:
+                    bw.answered(r.t_sec)
                 rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                        "decision": d, "opp_cycle": opp.cycle.state(),
                        "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
@@ -668,6 +695,8 @@ def main(argv=None) -> int:
                     help="let the model play The Log with no enemy ground unit in its path")
     ap.add_argument("--auto-queue", action="store_true",
                     help="tap OK on the result screen and Battle on the main menu (official app only) between matches")
+    ap.add_argument("--no-barrel-watch", dest="barrel_watch", action="store_false",
+                    help="do not run the Goblin Barrel in-flight detector (models/flight/barrel_v1)")
     ap.add_argument("--no-wincon-guard", dest="wincon_guard", action="store_false",
                     help="do not force an early Tesla / answer at an approaching Balloon, Hog, Giant, ...")
     ap.add_argument("--no-threat-guard", dest="threat_guard", action="store_false",
