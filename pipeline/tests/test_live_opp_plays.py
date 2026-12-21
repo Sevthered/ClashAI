@@ -89,9 +89,9 @@ def test_tower_tracker_rejects_a_low_misread_and_still_calls_real_rubble():
     tt = TowerTracker()
     tt.update([None, 3052, 3052, None, 3052, 3052], 0.0)
     tt.update([None, 3052, 3052, None, 3052, 257], 1.0)              # a misread: 2572 read as 257, never confirmed
-    for t in (1.5, 2.0, 2.5, 3.0, 3.5):
-        frac, alive = tt.update([None] * 6, t)
-    assert frac[5] == 1.0 and alive[5]                               # not taken, so no rubble call either
+    for t in (1.5, 2.0, 2.5, 3.0, 3.5):                               # then the right value again (a real misread)
+        frac, alive = tt.update([None, 3052, 3052, None, 3052, 2572], t)
+    assert abs(frac[5] - 2572 / 3052) < 1e-6 and alive[5]            # the 257 was never taken
     for t, v in ((4.0, 2100), (4.5, 1200), (5.0, 700), (5.5, 300)):   # a real fall, steps under BIG_DROP
         frac, alive = tt.update([None, 3052, 3052, None, 3052, v], t)
     for t in (6.0, 6.5, 7.0, 7.5, 8.0):                               # then rubble: no number for 2 s
@@ -152,3 +152,45 @@ def test_tower_tracker_ignores_a_dropped_digit_that_alternates():
         frac, _ = tt.update([None, 3052, 3052, None, 3052, v], t)
         t += 0.5
     assert abs(frac[5] - 1490 / 2761) < 1e-6
+
+
+def test_match_clock_is_continuous_between_timer_changes():
+    from pipeline.live.agent import MatchClock
+    c = MatchClock()
+    assert c(64.0, 100.0) == 63.0                                    # the timer just turned: 63 s have passed
+    assert abs(c(64.0, 100.4) - 63.4) < 1e-9
+    assert c(64.0, 101.7) == 64.0                                    # capped at the shown second
+    assert c(65.0, 101.8) == 64.0
+
+
+def test_snap_tap_uses_tile_centres_and_tesla_corners():
+    from pipeline.live.agent import snap_tap
+    x, y = snap_tap("x_bow", 2.75 / 18, 19.75 / 32)
+    assert (round(x * 18, 6), round(y * 32, 6)) == (2.5, 19.5)
+    x, y = snap_tap("tesla", 8.75 / 18, 20.75 / 32)
+    assert (round(x * 18, 6), round(y * 32, 6)) == (9.0, 21.0)
+
+
+def test_tower_tracker_a_big_fall_then_rubble_is_destroyed():
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 2534, 2534, None, 3052, 3052], 0.0)
+    tt.update([None, 2028, 2534, None, 3052, 3052], 1.0)
+    tt.update([None, None, 2534, None, 3052, 3052], 1.5)
+    tt.update([None, 647, 2534, None, 3052, 3052], 2.0)            # a drop > 1000, never confirmed by a reading
+    for t in (2.5, 3.0, 3.5, 4.0, 4.5, 5.0):                         # then rubble (match 1, my left princess)
+        frac, alive = tt.update([None, None, 2534, None, 3052, 3052], t)
+    assert frac[1] == 0.0 and not alive[1]
+    frac, _ = tt.update([None, 2534, 2534, None, 3052, 23534], 6.0)  # an impossible reading is ignored
+    assert frac[5] == 1.0
+
+
+def test_three_minions_over_reads_sharing_a_timer_second_are_minions():
+    det = ScreenOppPlays()
+    frames = []
+    for k in range(8):
+        t = 30.0 + (k // 2)                                         # the timer shows one value for two reads
+        frames.append((t, [D("minion", 1, 8.0 + i, 10.0 + 0.4 * k) for i in range(3)]))
+    frames.append((36.0, []))
+    plays = feed(det, frames)
+    assert [p.card for p in plays] == ["minions"] and plays[0].n_bodies == 3

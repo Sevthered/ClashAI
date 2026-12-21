@@ -109,3 +109,18 @@ def test_the_snowball_body_is_a_snowball():
     ev = run(si, [(30.0, [tiles("giant_snowball", 1, 9.0, 18.0)], [None] * 3),
                   (30.5, [tiles("giant_snowball", 1, 9.0, 19.5)], [None] * 3)])
     assert [e.spell for e in ev] == ["giant_snowball"]
+
+
+def test_reset_lets_tower_spells_fire_again_next_match():
+    si = SpellInference()
+    d = fireball_drop()
+    def match():
+        hp, frames = 3052.0, []
+        for k in range(20):
+            if k == 4:
+                hp -= d
+            frames.append((10.0 + 0.5 * k, [], [None, int(hp), 3052]))
+        return run(si, frames)
+    assert len(match()) == 1
+    si.reset()
+    assert len(match()) == 1                                          # R1: done_drops survived reset before

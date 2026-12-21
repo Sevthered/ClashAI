@@ -54,6 +54,7 @@ class Track:
     hits: int = 0
     first_xy: tuple = (0.0, 0.0)
     body: bool = False
+    read: int = -1                       # the read that last updated it: one detection per track per read
 
 
 @dataclass
@@ -96,6 +97,7 @@ class ScreenOppPlays:
         self.last_charge: dict[str, float] = {}
         self.plays: list[OppPlay] = []
         self.open_lanes: set = set()
+        self.n_read = 0
 
     def _card_for(self, unit: str, n: int, deep: bool) -> Optional[str]:
         cands = [c for c in self.direct.get(unit, []) if c[0] in self.cost]
@@ -112,6 +114,7 @@ class ScreenOppPlays:
     def update(self, t: float, detections: Sequence, open_lanes: Sequence[str] = ()) -> list[OppPlay]:
         """``open_lanes``: 'L' / 'R' for each of my princess towers that is down (its pocket is deployable)."""
         self.open_lanes = set(open_lanes)
+        self.n_read += 1
         enemy = [d for d in detections if d.side == 1]
         open_ = [tr for tr in self.tracks if t - tr.last_t <= COAST_S]
         self.tracks = open_
@@ -119,21 +122,21 @@ class ScreenOppPlays:
         for d in sorted(enemy, key=lambda d: -d.score):
             best, bd = None, float("inf")
             for i, tr in enumerate(self.tracks):
-                if i in used or tr.last_t >= t:
+                if i in used or tr.read == self.n_read:
                     continue
                 dist = float(np.hypot((d.x - tr.x) * 18, (d.y - tr.y) * 32))
-                if dist <= min(MATCH_R + MATCH_V * (t - tr.last_t), MATCH_MAX) and dist < bd:
+                if dist <= min(MATCH_R + MATCH_V * max(t - tr.last_t, 0.5), MATCH_MAX) and dist < bd:
                     best, bd = i, dist
             if best is None:
-                self.tracks.append(Track(d.x, d.y, t, t, Counter({d.bab: 1}), 1, (d.x, d.y)))
+                self.tracks.append(Track(d.x, d.y, t, t, Counter({d.bab: 1}), 1, (d.x, d.y), read=self.n_read))
                 used.add(len(self.tracks) - 1)
             else:
                 tr = self.tracks[best]
-                tr.x, tr.y, tr.last_t, tr.hits = d.x, d.y, t, tr.hits + 1
+                tr.x, tr.y, tr.last_t, tr.hits, tr.read = d.x, d.y, t, tr.hits + 1, self.n_read
                 tr.names[d.bab] += 1
                 used.add(best)
         for tr in self.tracks:
-            if tr.last_t == t:
+            if tr.read == self.n_read:
                 self.seen_units[tr.names.most_common(1)[0][0]] = t
             if not tr.body and tr.hits >= CONFIRM_HITS:
                 tr.body = True

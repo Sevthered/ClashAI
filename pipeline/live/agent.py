@@ -37,16 +37,47 @@ COSTS = {"x_bow": 6, "tesla": 4, "knight": 3, "archers": 3, "fireball": 4, "skel
 # the gate sat at 0.14-0.28 with 4-8 elixir while towers fell (8% of decisions above tau 0.35). Matching the training
 # rows on that match's logged reads: 25%.
 OPP_ELIXIR_PRIOR = 5.8
+CORNER_CARDS = frozenset({"tesla"})          # placed on tile corners in the replays (see LivePolicy.decide)
 # Lead: the simulator path shows the policy the board extrapolated 26 ticks (1.3 s) ahead to cover its action delay
 # (e1_eval cfg extrapolate_ticks); live, a tap lands ~0.5-1 s after the frame it was decided on (0.5 s loop, ~0.1 s
 # reads, the two-read hand check, ~0.2 s tap-to-game). Without it Tesla went down after Hogs / Rams had crossed
 # (matches 2-6). Enemy units are moved along their own measured velocity by LEAD_S; MAX_SPEED (tiles/s, BuildABot
 # unit_tracker) caps a velocity from a mismatched pair; a unit seen once has no velocity and stays put.
-LEAD_S, MAX_SPEED, VEL_MATCH_R = 0.7, 3.0, 2.0
+LEAD_S, MAX_SPEED, VEL_MATCH_R = 0.5, 3.0, 2.0    # R2 review: lead = the measured frame-to-tap delay, ~0.3-0.5 s
 # My own building can fire the detector's ENEMY channel (match 1: my X-Bow at tile (2.6, 20) read as theirs): an enemy
 # detection of a unit my cards make, within OWN_PLAY_R tiles of where I played that card in the last OWN_PLAY_S, is mine.
 OWN_PLAY_R, OWN_PLAY_S = 2.0, 40.0
 PRINCESS_FULL_FALLBACK, KING_PER_PRINCESS = 3052.0, 4824.0 / 3052.0   # level 11 HP; king / princess ratio
+
+
+def snap_tap(card: str, x: float, y: float) -> tuple[float, float]:
+    """Board point (x, y) -> where to tap. The game places on whole tiles, and a half-tile cell centre sits 0.25 tile
+    (~6 px) from a tile edge (match 5's X-Bow landed on the 12/11 boundary; 11.5 tiles from my back wall is out of
+    the enemy princess's reach, 12.5 is the pros' lock spot): tap the centre of the tile the point lies in, except
+    for ``CORNER_CARDS``, which the game centres on tile corners (R1 review: every Tesla in the replays has
+    x, y % 1000 == 0; X-Bow, Cannon, troops and spells sit at 500): tap the nearest corner."""
+    if card in CORNER_CARDS:
+        return float(np.round(x * 18) / 18), float(np.round(y * 32) / 32)
+    return float((np.floor(x * 18) + 0.5) / 18), float((np.floor(y * 32) + 0.5) / 32)
+
+
+class MatchClock:
+    """Seconds since the match start, continuous: the on-screen timer only shows whole seconds (R1 review: 65 of 137
+    decisions of match 1 shared a ``t_sec`` with the one before, so ``lead`` had no time step and the opponent tracker
+    opened duplicate tracks). The timer's value ``s`` covers (s - 1, s]; from the host time its value was first seen,
+    the clock advances with the host clock, capped at ``s``."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.shown: Optional[float] = None
+        self.since: float = 0.0
+
+    def __call__(self, t_sec: float, host: float) -> float:
+        if self.shown is None or t_sec != self.shown:
+            self.shown, self.since = float(t_sec), float(host)
+        return min(self.shown, self.shown - 1.0 + (float(host) - self.since)) if self.shown > 0 else self.shown
 
 
 class TowerTracker:
@@ -61,6 +92,7 @@ class TowerTracker:
     # HPFilter BIG_DROP): match 6 of 2026-12-21 read one tower as 2726 and 276 alternately (a dropped digit) and held
     # it at 9% for a minute, which the policy took as a tower to finish.
     BIG_DROP, BIG_DROP_AGREE = 1000.0, 0.03
+    MAX_HP = 6000.0                       # a read above this is a misread (match 6 read 23534); king max at level 15 ~5.8k
 
     def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0):
         self.pending_low: list[Optional[float]] = [None] * 6
@@ -72,13 +104,17 @@ class TowerTracker:
 
     def update(self, hp: list[Optional[int]], now: float) -> tuple[list[Optional[float]], list[bool]]:
         for i, v in enumerate(hp):
+            if v is not None and v > self.MAX_HP:
+                v = None
             if v is not None:
                 if self.max[i] is None or (self.cur[i] is None and v > self.max[i]):
                     self.max[i] = float(v)
                 big = self.cur[i] is not None and self.cur[i] - v > self.BIG_DROP
                 if big:
                     pl = self.pending_low[i]
-                    if pl is not None and abs(pl - v) <= self.BIG_DROP_AGREE * max(pl, 1.0):
+                    # confirmed by the next reading: the same value, or lower still (R1 review: a tower falling
+                    # 2028 -> 647 -> rubble never confirmed 647 and stayed "alive at 80%" to the end of match 1)
+                    if pl is not None and v <= pl * (1.0 + self.BIG_DROP_AGREE):
                         self.cur[i], self.pending_low[i], self.higher_since[i] = float(v), None, None
                     else:
                         self.pending_low[i] = float(v)       # wait for the next reading to agree
@@ -103,7 +139,8 @@ class TowerTracker:
         for i in range(6):
             m, c = self.max[i], self.cur[i]
             f = None if c is None else max(0.0, min(1.0, c / m))
-            gone = (i not in (0, 3) and f is not None and f < self.rubble_frac and self.unread_since[i] is not None
+            low = f if self.pending_low[i] is None else min(f if f is not None else 1.0, self.pending_low[i] / m)
+            gone = (i not in (0, 3) and low is not None and low < self.rubble_frac and self.unread_since[i] is not None
                     and now - self.unread_since[i] >= self.rubble_s)
             if gone:
                 f, self.cur[i] = 0.0, 0.0
@@ -132,6 +169,7 @@ class LivePolicy:
         self.done: list[tuple[int, int, float, float]] = []    # my accepted plays (tick, slot, x, y)
         self.prev_hand: Optional[list] = None                   # the previous read's hand (stability check)
         self.lead_s = LEAD_S
+        self.last_elixir: Optional[int] = None                  # the last elixir that read (an unread one holds it)
         self.prev_enemy: list = []                               # (t, bab, x_tiles, y_tiles) of the last read
         from .perception import game_data
         cards = game_data()["cards"]
@@ -188,10 +226,13 @@ class LivePolicy:
             towers.append(OC.Tower(side, kind, lane, f if alive[i] else 0.0, alive[i]))
         t = float(reads.t_sec)
         dbl, ot = OC._phase(t)
+        if reads.elixir is not None:
+            self.last_elixir = int(reads.elixir)
+        el = self.last_elixir if self.last_elixir is not None else 0   # R2: an unread elixir was fed as 0.5
         hand = tuple(self.deck.card_ids[self.slot_of_bab[c]] if c else -1 for c in reads.hand)
         nxt = self.deck.card_ids[self.slot_of_bab[reads.next_card]] if reads.next_card else -1
         return OC.BoardState(source="live", t_sec=t, t_source="timer", double_elixir=dbl, overtime=ot,
-                             my_elixir=min(10.0, float(reads.elixir or 0) + (0.5 if (reads.elixir or 0) < 10 else 0.0)),
+                             my_elixir=min(10.0, float(el) + (0.5 if el < 10 else 0.0)),
                              my_elixir_exact=True, opp_elixir=float(opp_elixir),
                              my_hand=hand, my_next=nxt, towers=tuple(towers), units=units, spells=spells,
                              deck=self.deck.card_ids)
@@ -216,17 +257,14 @@ class LivePolicy:
         for pos, c in enumerate(reads.hand):
             if c and reads.ready[pos] and stable is not None and stable[pos] == c:
                 ready_slots[self.slot_of_bab[c]] = True
-        allowed = self.E.allowed_slots(hand[0] & ready_slots, self.costs, float(reads.elixir or 0))
+        allowed = self.E.allowed_slots(hand[0] & ready_slots, self.costs,
+                                       float(reads.elixir if reads.elixir is not None else (self.last_elixir or 0)))
         d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False, device=self.device)
         d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2))
         if d["play"]:
             x, y = cell_xy(d["cell"], self.grid)
-            # tap the centre of the TILE the cell lies in: the game places on whole tiles, and a half-tile cell centre
-            # sits 0.25 tile (~6 px) from a tile edge. Match 5's X-Bow (cell 1409 -> 12.25 tiles from my back wall)
-            # landed on the 12/11 tile boundary; 11.5 is out of range of the enemy princess (RoyaleSim: 0 damage in
-            # 20 s), 12.5 is the pros' lock spot (2,440).
-            x = (np.floor(x * 18) + 0.5) / 18
-            y = (np.floor(y * 32) + 0.5) / 32
+            card0 = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
+            x, y = snap_tap(card0, x, y)
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
             d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
         return d
@@ -294,6 +332,7 @@ def run_offline(a) -> int:
     from .opp_plays import LiveOppElixir
     perc, pol, towers, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), TowerTracker(), LiveOppElixir()
     pol.lead_s = a.lead_s
+    clock = MatchClock()
     files = sorted(Path(a.frames).glob("frame_*.png"))
     plays = 0
     with open(a.log, "w", encoding="utf-8") as log:
@@ -303,6 +342,7 @@ def run_offline(a) -> int:
             r = perc.read(img)
             if not r.in_battle:
                 continue
+            r.t_sec = clock(r.t_sec, now)
             frac, alive = towers.update(r.tower_hp, now)
             pol.own_fix(r)
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
@@ -329,6 +369,7 @@ def run_live(a) -> int:
     from .spells import SpellInference
     perc, pol, opp, spells = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir(), SpellInference()
     pol.lead_s = a.lead_s
+    clock = MatchClock()
     profile = load_device(a.device)
     warp = device_warp(profile, OC.load_deck("xbow30"))
     log = open(a.log, "a", encoding="utf-8")
@@ -367,11 +408,14 @@ def run_live(a) -> int:
                             return 0
                     continue
                 last_battle = now
+                r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
                 if not in_match:
                     in_match, towers = True, TowerTracker()
-                    pol.done, pol.prev_hand, pol.prev_enemy = [], None, []
+                    pol.done, pol.prev_hand, pol.prev_enemy, pol.last_elixir = [], None, [], None
                     opp.reset()
                     spells.reset()
+                    clock.reset()
+                    perc._last_cards = None
                     print("match started", flush=True)
                     log.write(json.dumps({"event": "match_start", "time": time.time()}) + "\n")
                 frac, alive = towers.update(r.tower_hp, now)
@@ -401,7 +445,6 @@ def run_live(a) -> int:
                     rec["accepted"] = ok
                     if ok:
                         pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))
-                    pol.prev_hand = None                        # the hand changes after a play: re-establish
                     next_t = time.monotonic() + a.decide_every
                 log.write(json.dumps(rec) + "\n")
                 log.flush()

@@ -106,6 +106,7 @@ class SpellInference:
         self.events: list[SpellEvent] = []
         self.snow_seen: list[tuple[float, float, float]] = []
         self.enemy_hist: list[tuple[float, list]] = []                  # (t, [(x, y) tiles]) of the last NEAR_S
+        self.done_drops: list[list[tuple[float, float]]] = [[], [], []]  # resolved drops (isolation check)
 
     def known_deck(self, deck: Sequence[str]) -> None:
         """Restrict candidates to the spells in the opponent's deck once ``opp_plays.OppCycle`` has 8 cards."""
@@ -137,7 +138,6 @@ class SpellInference:
             t0 = self.drops[i][0][0]
             win = [d for d in self.drops[i] if d[0] - t0 <= WAVE_S]
             self.drops[i] = [d for d in self.drops[i] if d[0] - t0 > WAVE_S]
-            self.done_drops = getattr(self, "done_drops", [[], [], []])
             prior = [d for d in self.done_drops[i] if t0 - d[0] <= ISOLATE_S]
             after = [d for d in self.drops[i] if d[0] - (win[-1][0]) <= ISOLATE_S]
             self.done_drops[i] = [d for d in self.done_drops[i] if t - d[0] <= 10.0] + win
