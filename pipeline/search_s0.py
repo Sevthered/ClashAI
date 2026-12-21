@@ -963,15 +963,23 @@ def setup_job(run, census, opp_id: str, seed: int):
     return None
 
 
+def _row_cfg() -> dict:
+    """On EVERY match row: the learner's plain gate threshold and its --obs-noise spec (None = clean), so a row read
+    without its run.json still says what it ran (run.json once recorded the constant TAU_PLAIN; fixed db46350)."""
+    lcfg = getattr(_W.get("runner"), "lcfg", None) or {}
+    return {"tau_plain": lcfg.get("tau"), "obs_noise": lcfg.get("obs_noise")}
+
+
 def _run_job(job: tuple) -> dict:
     arm, opp_id, seed, deadline = job
     if deadline and time.time() > deadline:
-        return {"arm": arm, "opp": opp_id, "seed": seed, "skipped": "wall budget"}
+        return {"arm": arm, "opp": opp_id, "seed": seed, "skipped": "wall budget", **_row_cfg()}
     got = setup_job(_W["runner"], _W["census"], opp_id, seed)
     if got is None:
-        return {"arm": arm, "opp": opp_id, "seed": seed, "skipped": "no loadable deck"}
+        return {"arm": arm, "opp": opp_id, "seed": seed, "skipped": "no loadable deck", **_row_cfg()}
     m, name = got
     rec = _W["runner"].play(arm, m, deadline or None)
+    rec.update(_row_cfg())
     rec["opp_deck_name"] = name
     for k in ("pipeline_decisions", "follow_ups"):         # the learner side's mechanism tallies (present only when the mechanism is on)
         if k in _W["runner"].last_result:
@@ -1147,7 +1155,8 @@ def main(argv=None) -> int:
                          "12 s matches; default off")
     ap.add_argument("--obs-noise", default=None, metavar="SPEC",
                     help="reader-noise experiment: the LEARNER's board through pipeline.live_noise (e.g. "
-                         "recall=0.6,junk=0.35,pos=0.45,team=0.15,hp; none = off)")
+                         "recall=0.6,junk=0.35,pos=0.45,team=0.15,hp; opt-in realism keys side=enemy, coast=K, "
+                         "junk_mode=near_enemy; none = off)")
     ap.add_argument("--learner-delay-ticks", type=int, default=None,
                     help="the LEARNER's decision-to-landing delay in ticks (default live_cfg's 26)")
     ap.add_argument("--learner-extrap-ticks", type=int, default=None,
