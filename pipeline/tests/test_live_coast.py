@@ -21,12 +21,36 @@ def _det(bab, x_tiles, y_tiles, side=1):
 
 def test_one_missed_read_is_held_then_dropped():
     pol = _pol()
+    pol.coast(_reads(9.5, [_det("sparky", 3.5, 14.5)]))
     assert pol.coast(_reads(10.0, [_det("sparky", 3.5, 15.0)])) == 0
     r = _reads(10.5, [])
     assert pol.coast(r) == 1
     assert r.units[0].held and r.units[0].bab == "sparky"
     r = _reads(10.0 + COAST_S + 0.25, [])        # second miss: past COAST_S from the last real read
     assert pol.coast(r) == 0 and r.units == []
+
+
+def test_one_read_junk_is_not_held():
+    pol = _pol()
+    pol.coast(_reads(10.0, [_det("phoenix_egg", 14.0, 12.0)]))
+    r = _reads(10.5, [])
+    assert pol.coast(r) == 0 and r.units == []
+
+
+def test_hits_count_reads_running():
+    pol = _pol()
+    for k, t in enumerate((10.0, 10.5, 11.0)):
+        r = _reads(t, [_det("hog_rider", 3.5, 12.0 + k)])
+        pol.coast(r)
+        assert r.units[0].hits == k + 1
+
+
+def test_no_hold_still_counts_hits():
+    pol = _pol()
+    pol.coast(_reads(10.0, [_det("sparky", 3.5, 15.0)]), hold=False)
+    pol.coast(_reads(10.5, [_det("sparky", 3.5, 15.0)]), hold=False)
+    r = _reads(11.0, [])
+    assert pol.coast(r, hold=False) == 0 and r.units == []
 
 
 def test_reread_nearby_is_not_duplicated():
@@ -38,6 +62,7 @@ def test_reread_nearby_is_not_duplicated():
 
 def test_other_name_or_far_does_not_count_as_reread():
     pol = _pol()
+    pol.coast(_reads(9.5, [_det("sparky", 3.5, 15.0)]))
     pol.coast(_reads(10.0, [_det("sparky", 3.5, 15.0)]))
     r = _reads(10.5, [_det("hunter", 3.5, 15.0), _det("sparky", 14.0, 15.0)])
     assert pol.coast(r) == 1 and sum(u.held for u in r.units) == 1

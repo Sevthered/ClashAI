@@ -51,7 +51,9 @@ OWN_PLAY_R, OWN_PLAY_S = 2.0, 40.0
 # it Logged a Skeleton instead): an enemy detection not re-read is held at its last (led) position for COAST_S, i.e.
 # through ONE missed read at the 0.5 s cadence (BuildABot unit_tracker coasts 0.6 s); a re-read is a same-name
 # detection within COAST_R tiles. Longer holds would feed dead units to the policy (training boards drop them at once).
-COAST_S, COAST_R = 0.75, 3.0
+# Match 13 held up to 7 one-read junk detections (elixir golems, phoenix egg, Goblinstein): only a detection read on
+# COAST_HITS reads running is held (BuildABot CONFIRM_HITS 2).
+COAST_S, COAST_R, COAST_HITS = 0.75, 3.0, 2
 PRINCESS_FULL_FALLBACK, KING_PER_PRINCESS = 3052.0, 4824.0 / 3052.0   # level 11 HP; king / princess ratio
 
 
@@ -177,6 +179,11 @@ class LivePolicy:
         self.last_elixir: Optional[int] = None                  # the last elixir that read (an unread one holds it)
         self.prev_enemy: list = []                               # (t, bab, x_tiles, y_tiles) of the last read
         self.tracks: list = []                                   # (t_last_read, Detection) of enemies, for coast()
+        from .guards import SiegeWatch
+        self.siege = SiegeWatch()
+        self.threat_guard = True
+        self.reserve = 0.0                                       # elixir kept back always (0 = only after siege)
+        self.siege_reserve = True                                # keep guards.SIEGE_RESERVE once siege was seen
         from .perception import game_data
         cards = game_data()["cards"]
         self.units_of = {c: set(cards[c].get("units") or []) for c in XBOW30_BAB}
@@ -218,21 +225,23 @@ class LivePolicy:
         self.prev_enemy = [(t, d.bab, x, y) for d, x, y in cur]   # the MEASURED positions, not the led ones
         return {"moved": moved, "max_tiles": round(big, 2)}
 
-    def coast(self, reads) -> int:
-        """In place: add to ``reads.units`` each enemy last read within COAST_S seconds that this read lacks (no
-        same-name enemy within COAST_R tiles), flagged ``held``; returns how many. Call after ``lead`` (positions held
-        are the led ones) and after the opponent counter and the spell layer, which must see only real reads."""
+    def coast(self, reads, hold: bool = True) -> int:
+        """In place: set each enemy detection's ``hits`` (reads running it was seen on: a same-name enemy within
+        COAST_R tiles on the last read) and, with ``hold``, add to ``reads.units`` each enemy last read within COAST_S
+        seconds on COAST_HITS+ reads running that this read lacks, flagged ``held``; returns how many were held. Call
+        after ``lead`` (positions held are the led ones) and after the opponent counter and the spell layer, which
+        must see only real reads."""
         from dataclasses import replace
         t = float(reads.t_sec)
         cur = [d for d in reads.units if d.side == 1]
-        held = []
-        for t0, p in self.tracks:
-            if not 0 < t - t0 <= COAST_S:
-                continue
-            if any(d.bab == p.bab and np.hypot((d.x - p.x) * 18, (d.y - p.y) * 32) <= COAST_R for d in cur):
-                continue
-            held.append((t0, p))
-        self.tracks = [(t, replace(d, held=False)) for d in cur] + held
+        recent = [(t0, p) for t0, p in self.tracks if 0 < t - t0 <= COAST_S]
+        near = lambda d, p: d.bab == p.bab and np.hypot((d.x - p.x) * 18, (d.y - p.y) * 32) <= COAST_R
+        for d in cur:
+            prev = [p for t0, p in recent if t0 < t and not p.held and near(d, p)]
+            d.hits = 1 + max((p.hits for p in prev), default=0)
+        held = [(t0, p) for t0, p in recent
+                if hold and p.hits >= COAST_HITS and not any(near(d, p) for d in cur)]
+        self.tracks = [(t, replace(d, held=False)) for d in cur] + [(t0, replace(p, held=True)) for t0, p in held]
         reads.units.extend(replace(p, held=True) for _, p in held)
         return len(held)
 
@@ -263,6 +272,18 @@ class LivePolicy:
                              my_hand=hand, my_next=nxt, towers=tuple(towers), units=units, spells=spells,
                              deck=self.deck.card_ids)
 
+    def _cell_near(self, enc, slot: int, tx: float, ty: float, r: float) -> int:
+        """The model's best cell for ``slot`` among cells in my half (y >= guards.MY_HALF_Y tiles) within ``r`` tiles
+        of tile (tx, ty) (the forced answer's spot: match 13 offline, a forced Archers went behind my king)."""
+        import torch
+        from pipeline.model_v3 import cell_xy
+        from . import guards as G
+        with torch.no_grad():
+            lg = self.policy.cell_logits(enc, torch.tensor([slot], device=self.device))[0].float().cpu().numpy()
+        xy = np.array([cell_xy(c, self.grid) for c in range(lg.shape[0])]) * [18, 32]
+        ok = (xy[:, 1] >= G.MY_HALF_Y) & (np.hypot(xy[:, 0] - tx, xy[:, 1] - ty) <= r)
+        return int(np.argmax(np.where(ok, lg, -np.inf))) if ok.any() else int(np.argmax(lg))
+
     def decide(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR) -> dict:
         """``reads`` after ``own_fix``; ``opp_elixir`` from ``opp_plays.LiveOppElixir`` (or the prior)."""
         from pipeline import obs_contract as OC
@@ -283,9 +304,34 @@ class LivePolicy:
         for pos, c in enumerate(reads.hand):
             if c and reads.ready[pos] and stable is not None and stable[pos] == c:
                 ready_slots[self.slot_of_bab[c]] = True
-        allowed = self.E.allowed_slots(hand[0] & ready_slots, self.costs,
-                                       float(reads.elixir if reads.elixir is not None else (self.last_elixir or 0)))
-        d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False, device=self.device)
+        elixir = float(reads.elixir if reads.elixir is not None else (self.last_elixir or 0))
+        allowed = self.E.allowed_slots(hand[0] & ready_slots, self.costs, elixir)
+        from . import guards as G
+        t_now = float(reads.t_sec)
+        threat = self.siege.update(t_now, reads.units)
+        answer = np.zeros(8, bool)
+        for c in G.ANSWER_CARDS:
+            answer[self.slot_of_bab[c]] = True
+        rule = None
+        if self.threat_guard and threat is not None and self.siege.should_force(t_now) and (allowed & answer).any():
+            d = self.E.live_decide(self.policy, enc, heads, p, allowed & answer, tau=self.tau, stalled=True,
+                                   device=self.device)
+            rule = "threat"
+        else:
+            reserve = max(self.reserve, G.SIEGE_RESERVE if (self.siege_reserve and self.siege.seen_siege) else 0.0)
+            if threat is None and reserve > 0:
+                kept = G.reserve_mask(allowed, self.costs, elixir, reads.units, reserve)
+                if (kept != allowed).any():
+                    rule = "reserve"
+                allowed = kept
+            d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False,
+                                   device=self.device)
+            if rule == "reserve" and not d["play"] and d["why"] == "no_affordable":
+                d = dict(d, why="reserve")
+        if rule == "threat" and d["play"] and d["slot"] != self.slot_of_bab["fireball"]:
+            d = dict(d, cell=self._cell_near(enc, d["slot"], threat[0], G.MY_HALF_Y + 0.5, G.ANSWER_R))
+        if d["play"] and threat is not None and answer[d["slot"]]:
+            self.siege.answered(t_now)
         guarded = None
         if self.log_guard and d["play"] and d["slot"] == self.slot_of_bab["the_log"]:
             x0, y0 = cell_xy(d["cell"], self.grid)
@@ -296,10 +342,14 @@ class LivePolicy:
                 d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False,
                                        device=self.device)
         d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2),
-                 **({"log_guard_blocked_cell": guarded} if guarded is not None else {}))
+                 **({"log_guard_blocked_cell": guarded} if guarded is not None else {}),
+                 **({"rule": rule} if rule else {}),
+                 **({"threat": [round(v, 2) for v in threat]} if threat is not None else {}))
         if d["play"]:
             x, y = cell_xy(d["cell"], self.grid)
             card0 = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
+            if rule == "threat" and card0 == "fireball":
+                x, y = threat[0] / 18, threat[1] / 32            # the building itself, not the model's cell
             x, y = snap_tap(card0, x, y)
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
             d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
@@ -381,11 +431,12 @@ def run_offline(a) -> int:
     perc, pol, towers, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), TowerTracker(), LiveOppElixir()
     pol.lead_s = a.lead_s
     clock = MatchClock()
-    files = sorted(Path(a.frames).glob("frame_*.png"))
+    # record.py frames (frame_<i>_<ms>.png) or --save-frames JPEGs (f_<monotonic ms>.jpg)
+    files = sorted(Path(a.frames).glob("frame_*.png")) or sorted(Path(a.frames).glob("f_*.jpg"))
     plays = 0
     with open(a.log, "w", encoding="utf-8") as log:
         for f in files[:: a.every]:
-            now = int(f.stem.split("_")[2]) / 1000.0
+            now = int(f.stem.split("_")[-1]) / 1000.0
             img = np.asarray(Image.open(f).convert("RGB"))
             r = perc.read(img)
             if not r.in_battle:
@@ -395,10 +446,13 @@ def run_offline(a) -> int:
             pol.own_fix(r)
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
             pol.lead(r)
-            if a.coast:
-                pol.coast(r)
+            pol.coast(r, hold=a.coast)
             d = pol.decide(r, frac, alive, oe)
             plays += int(d["play"])
+            if d["play"] and d.get("rule"):
+                print(f"   rule={d['rule']} threat={d.get('threat')}")
+            if d.get("why") == "reserve":
+                print(f"{f.name} t={r.t_sec:.1f} el={r.elixir} RESERVE blocked")
             log.write(json.dumps({"frame": f.name, "reads": _jsonable(r), "tower_frac": frac, "decision": d,
                                   "opp_cycle": opp.cycle.state()}) + "\n")
             if d["play"]:
@@ -420,6 +474,7 @@ def run_live(a) -> int:
     perc, pol, opp, spells = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir(), SpellInference()
     pol.lead_s = a.lead_s
     pol.log_guard = a.log_guard
+    pol.threat_guard, pol.siege_reserve, pol.reserve = a.threat_guard, a.siege_reserve, a.reserve
     clock = MatchClock()
     profile = load_device(a.device)
     warp = device_warp(profile, OC.load_deck("xbow30"))
@@ -464,6 +519,7 @@ def run_live(a) -> int:
                     in_match, towers = True, TowerTracker()
                     pol.done, pol.prev_hand, pol.prev_enemy, pol.last_elixir = [], None, [], None
                     pol.tracks = []
+                    pol.siege.reset()
                     opp.reset()
                     spells.reset()
                     clock.reset()
@@ -476,7 +532,7 @@ def run_live(a) -> int:
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
                 sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
                 led = pol.lead(r)                                   # after the counter / spells: they track measured
-                n_held = pol.coast(r) if a.coast else 0
+                n_held = pol.coast(r, hold=a.coast)
                 d = pol.decide(r, frac, alive, oe)
                 rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                        "decision": d, "opp_cycle": opp.cycle.state(),
@@ -531,6 +587,12 @@ def main(argv=None) -> int:
                     help="move enemy units this many seconds along their velocity before the policy sees them (0 = off)")
     ap.add_argument("--no-log-guard", dest="log_guard", action="store_false",
                     help="let the model play The Log with no enemy ground unit in its path")
+    ap.add_argument("--no-threat-guard", dest="threat_guard", action="store_false",
+                    help="do not force an answer card at an enemy X-Bow / Mortar near the river")
+    ap.add_argument("--no-siege-reserve", dest="siege_reserve", action="store_false",
+                    help="do not keep 4 elixir back once the opponent has shown a siege card")
+    ap.add_argument("--reserve", type=float, default=0.0,
+                    help="elixir to keep back on every non-defensive play from the start (0 = off)")
     ap.add_argument("--no-coast", dest="coast", action="store_false",
                     help="do not hold an enemy detection through one missed read")
     ap.add_argument("--save-frames", type=Path, default=None, help="also save phone frames (JPEG) here, for labelling")

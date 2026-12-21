@@ -130,6 +130,7 @@ class Detection:
     score: float
     bab: str
     held: bool = False                        # not read this time: carried from an earlier read (LivePolicy.coast)
+    hits: int = 1                             # reads running this detection was seen on (LivePolicy.coast)
 
 
 @dataclass
