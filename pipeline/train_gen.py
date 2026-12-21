@@ -7,9 +7,11 @@ weights): cell CE on PLAY rows teacher-forced on the pro's card IDENTITY, card C
 rows, gate BCE on all rows, 0.5 x wait CE (pointer over the 8 deck cards) on WAIT rows, 0.5 x crown-diff CE on all
 rows (card / wait: rows with no valid target are excluded, and a head with none in the batch contributes 0).
 Each epoch scores the FULL v3val rows (the S1-comparable instrument) and a FIXED seed-0 sample of ``--val-sample`` all-deck
-val rows (default 30,000; ids recorded in the history json); checkpoint = best ``--select`` metric (S1's default
-cell_tile_top1) on that sample, written to ``--out-dir/gen[_tag]_s<seed>.pt`` with S1's layout + ``gen`` /
-``card_vocab`` / ``d_c``.
+val rows (default 30,000; ids recorded in the history json); checkpoint = best ``--select`` score (``select_score``:
+default ``cell`` = S1's cell_tile_top1 on that sample; ``cell_gate`` = its mean with the v3val gate_bal_acc), written to
+``--out-dir/gen[_tag]_s<seed>.pt`` with S1's layout + ``gen`` / ``card_vocab`` / ``d_c`` / ``data_meta.split``.
+``--finetune-from``: the starting weights are scored first (epoch 0) and saved as the checkpoint; an epoch replaces them
+only if it beats them, so a fine-tune never ships worse than its generalist on its own selection score.
 ``--limit-rows N``: a seeded random N of the TRAIN rows (v3val is always complete).
 ``--deck-weighting sqrt``: each epoch draws len(train) rows WITH replacement, row weight 1 / sqrt(train rows of its
 deck), so a deck's share goes as sqrt(its rows) instead of its rows (icebow/hogeq sides dominate the starter).
@@ -352,10 +354,90 @@ def main_opp(a, arrs: dict, meta: dict) -> int:
     return 0
 
 
-def finetune_init(st0: dict, a, vocab_list: list) -> dict:
+SELECT_MODES = ("cell", "cell_gate")
+
+
+def select_score(ev: dict, mode: str) -> float:
+    """The checkpoint-selection score of one epoch's eval. ``cell`` (default) = val ``cell_tile_top1`` (S1's metric);
+    ``cell_gate`` = mean of val ``cell_tile_top1`` and the v3val play/wait gate ``gate_bal_acc`` (the all-deck val
+    gate when the v3val instrument is empty)."""
+    if mode == "cell":
+        return float(ev["cell_tile_top1"])
+    if mode == "cell_gate":
+        gate = (ev.get("v3val") or {}).get("gate_bal_acc", ev["gate_bal_acc"])
+        return 0.5 * (float(ev["cell_tile_top1"]) + float(gate))
+    raise ValueError(f"--select {mode!r}: one of {SELECT_MODES}")
+
+
+def split_rule(meta: dict) -> dict:
+    """What decides a replay's split in ``dataset_gen.build`` (val if crc(tag) % 100 < val_pct OR the tag is in the
+    v3val npz's val set): ``val_pct`` and the v3val tag set -- its sha256 when recorded, else its size and the npz's
+    file name (a path differs between hosts; the name and count do not)."""
+    r = {}
+    if meta.get("val_pct") is not None:
+        r["val_pct"] = int(meta["val_pct"])
+    if meta.get("v3val_tags") is not None:
+        r["v3val_tags"] = int(meta["v3val_tags"])
+    if meta.get("v3val_tags_sha256"):
+        r["v3val_tags_sha256"] = str(meta["v3val_tags_sha256"])
+    elif meta.get("v3val_npz"):
+        r["v3val_npz"] = Path(str(meta["v3val_npz"])).name
+    return r
+
+
+def _dataset_meta(path: Path) -> dict | None:
+    """A dataset's meta from disk without loading its arrays: the .json beside the npz, else the npz's own ``meta``
+    member, else an extracted directory's meta.npy; None when none of them is here."""
+    try:
+        if path.with_suffix(".json").is_file():
+            return json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        if path.is_file():
+            with np.load(path, allow_pickle=False) as z:
+                return json.loads(str(z["meta"]))
+        if (path / "meta.npy").is_file():
+            return json.loads(str(np.load(path / "meta.npy", allow_pickle=False)))
+    except (OSError, ValueError, KeyError):
+        return None
+    return None
+
+
+def check_split(st0: dict, meta: dict, allow: bool) -> None:
+    """The fine-tune dataset's validation split rule must be the parent's, else val rows the fine-tune selects on can
+    be replays the parent trained on (and the reverse). Parent rule: the checkpoint's ``data_meta.split``, else the
+    meta of its ``args.data`` file when that is on this host; nothing recorded = a warning, not a refusal."""
+    parent = (st0.get("data_meta") or {}).get("split")
+    src = "checkpoint data_meta"
+    if parent is None:
+        data = (st0.get("args") or {}).get("data")
+        pm = _dataset_meta(Path(data)) if data else None
+        parent, src = (split_rule(pm), f"parent dataset {data}") if pm is not None else (None, None)
+    if not parent:
+        print(json.dumps({"warning": "--finetune-from: the parent checkpoint records no dataset split rule and its "
+                                     "dataset meta is not on this host; the validation split could not be checked"}),
+              flush=True)
+        return
+    mine = split_rule(meta)
+    if "v3val_tags_sha256" in parent and "v3val_tags_sha256" in mine:   # the set itself: the file name is moot
+        parent, mine = ({k: v for k, v in d.items() if k != "v3val_npz"} for d in (parent, mine))
+    else:                                                                  # one side is old: compare size + name only
+        parent, mine = ({k: v for k, v in d.items() if k != "v3val_tags_sha256"} for d in (parent, mine))
+    diff = {k: {"parent": parent[k], "finetune": mine[k]} for k in parent.keys() & mine.keys() if parent[k] != mine[k]}
+    if not parent.keys() & mine.keys():
+        print(json.dumps({"warning": f"--finetune-from: no split-rule field in common with the {src}; not checked"}),
+              flush=True)
+    elif diff:
+        msg = (f"--finetune-from: the dataset's validation split rule differs from the {src}: {json.dumps(diff)} "
+               "(rebuild with the parent's dataset_gen --val-pct / --v3val-npz, or pass --allow-split-mismatch)")
+        if not allow:
+            raise ValueError(msg)
+        print(json.dumps({"warning": msg, "allow_split_mismatch": True}), flush=True)
+
+
+def finetune_init(st0: dict, a, vocab_list: list, meta: dict | None = None) -> dict:
     """``--finetune-from``: check the checkpoint fits this run and take its shape; returns its state dict. The card
     ids must be the checkpoint's (else every card embedding row would mean another card), and the feature version
-    the same; d / layers / d_c are the checkpoint's whatever the flags say."""
+    the same; d / layers / d_c are the checkpoint's whatever the flags say. ``meta`` (the fine-tune dataset's): its
+    validation split rule must be the parent's (``check_split``; ``--allow-split-mismatch`` downgrades to a warning)."""
     if not st0.get("gen"):
         raise ValueError("--finetune-from needs a generalist checkpoint (no 'gen' key)")
     if st0.get("architecture") or st0.get("memory"):
@@ -368,6 +450,8 @@ def finetune_init(st0: dict, a, vocab_list: list) -> dict:
         raise ValueError(f"--finetune-from: feature_version {o.get('feature_version')} != {a.feature_version}")
     if o.get("cue_data") or a.cue_data is not None:
         raise ValueError("--finetune-from with cue sidecars is not wired")
+    if meta is not None:
+        check_split(st0, meta, bool(getattr(a, "allow_split_mismatch", False)))
     a.d, a.layers, a.d_c = int(o["d"]), int(o["layers"]), int(o["d_c"])
     return st0["model"]
 
@@ -414,7 +498,9 @@ def main(argv=None) -> int:
     ap.add_argument("--row-weights", type=Path, default=None,
                     help="step d: a per-row weight .npy for THIS --data (unfavourable "
                          "matchups x3); each epoch draws len(train) rows with replacement in proportion. Absent = unchanged")
-    ap.add_argument("--select", default="cell_tile_top1")
+    ap.add_argument("--select", default="cell", choices=SELECT_MODES,
+                    help="checkpoint selection: cell = val cell_tile_top1 (default, unchanged); cell_gate = mean of "
+                         "val cell_tile_top1 and the v3val gate_bal_acc")
     ap.add_argument("--val-sample", type=int, default=30000,
                     help="per-epoch all-deck val = a FIXED seed-0 sample of N val rows (0 = all); v3val is always full")
     ap.add_argument("--opp-timing", action="store_true", help="timing head (10-tick slot survival) replaces the gate")
@@ -434,6 +520,9 @@ def main(argv=None) -> int:
     ap.add_argument("--finetune-from", type=Path, default=None,
                     help="start from this generalist checkpoint (its d / layers / d_c; the dataset must share its "
                          "card_vocab: dataset_gen --vocab-from)")
+    ap.add_argument("--allow-split-mismatch", action="store_true",
+                    help="--finetune-from: warn instead of refusing when the dataset's validation split rule (val_pct, "
+                         "v3val tag set) differs from the parent checkpoint's dataset")
     ap.add_argument("--patience", type=int, default=0,
                     help="stop after this many epochs without a better --select (0 = run every epoch)")
     ap.add_argument("--max-steps", type=int, default=0)
@@ -523,7 +612,7 @@ def main(argv=None) -> int:
     init_state = None
     if a.finetune_from is not None:
         st0 = torch.load(a.finetune_from, map_location="cpu", weights_only=False)
-        init_state = finetune_init(st0, a, vocab_list)
+        init_state = finetune_init(st0, a, vocab_list, meta)
     model = GenModel(d=a.d, layers=a.layers, d_c=a.d_c, n_cards=len(vocab_list), feature_version=a.feature_version).to(dev)
     if a.cue_data is not None:
         model.add_cue_in()                                    # zero-init (STEP_C_SPEC 3); trained from row 1 here
@@ -550,6 +639,14 @@ def main(argv=None) -> int:
     tag = f"{a.tag}_s{a.seed}" if a.tag else f"s{a.seed}"
     ckpt = a.out_dir / f"gen_{tag}.pt"
     hist, best, stale = [], -1.0, 0
+    _args = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}
+    data_meta = {"split": split_rule(meta), "data": str(a.data)}
+
+    def save(epoch: int, ev: dict) -> None:
+        torch.save({"model": model.state_dict(), "args": _args, "deck": "generalist", "epoch": epoch, "val": ev,
+                    "n_params": n_params, "gen": True, "card_vocab": vocab_list, "d_c": a.d_c, "data_meta": data_meta,
+                    **({"finetuned_from": str(a.finetune_from)} if a.finetune_from is not None else {})}, ckpt)
+
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
@@ -560,6 +657,11 @@ def main(argv=None) -> int:
               flush=True)
         print(json.dumps({"v3val": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev0_v3.items()}}),
               flush=True)
+        # the generalist is the bar: saved as the checkpoint now, replaced only by an epoch that beats it
+        ev0.update({"epoch": 0, "start": True, "v3val": ev0_v3})
+        ev0["select_score"] = best = select_score(ev0, a.select)
+        hist.append(ev0)
+        save(0, ev0)
     for ep in range(a.epochs):
         model.train()
         te = time.time()
@@ -594,16 +696,14 @@ def main(argv=None) -> int:
                    "seconds": round(time.time() - t0),
                    "gpu_peak_mb": round(torch.cuda.max_memory_allocated() / 2 ** 20) if dev.type == "cuda" else None,
                    "v3val": ev_v3})
+        ev["select_score"] = select_score(ev, a.select)
         hist.append(ev)
         print(json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev.items()
                           if k not in ("train_parts", "v3val")}), flush=True)
         print(json.dumps({"v3val": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev_v3.items()}}), flush=True)
-        if ev[a.select] > best:
-            best, stale = ev[a.select], 0
-            _args = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}
-            torch.save({"model": model.state_dict(), "args": _args, "deck": "generalist", "epoch": ep + 1, "val": ev,
-                        "n_params": n_params, "gen": True, "card_vocab": vocab_list, "d_c": a.d_c,
-                        **({"finetuned_from": str(a.finetune_from)} if a.finetune_from is not None else {})}, ckpt)
+        if ev["select_score"] > best:
+            best, stale = ev["select_score"], 0
+            save(ep + 1, ev)
         else:
             stale += 1
         (a.out_dir / f"hist_gen_{tag}.json").write_text(json.dumps({"seed": a.seed, "n_params": n_params,
@@ -615,11 +715,18 @@ def main(argv=None) -> int:
     st = torch.load(ckpt, map_location=dev)
     model.load_state_dict(st["model"])
     ev_tr = evaluate(model, rows.view(rng.choice(tr_idx, size=min(len(tr_idx), 20000), replace=False)), grid=a.grid)
-    bestv = max(hist, key=lambda h: h[a.select])
+    bestv = max(hist, key=lambda h: h["select_score"])         # first max = the saved one (saves need a strict gain)
+    kept_start = a.finetune_from is not None and bestv["epoch"] == 0
+    if kept_start:
+        print(json.dumps({"kept_start": True, "select": a.select, "start_score": best,
+                          "note": "no fine-tune epoch beat the starting generalist; the checkpoint is its weights"}),
+              flush=True)
     final = {"seed": a.seed, "n_params": n_params, "best_val": bestv, "train_subset": ev_tr, "ckpt": str(ckpt),
              "epochs": a.epochs, "train_rows": int(len(tr_idx)), "seconds": round(time.time() - t0)}
     (a.out_dir / f"final_gen_{tag}.json").write_text(json.dumps(final, indent=1))
-    print(json.dumps({"FINAL": tag, "epoch": bestv["epoch"], "val_cell_half": bestv["cell_half_top1"],
+    print(json.dumps({"FINAL": tag, "epoch": bestv["epoch"], "select": a.select, "select_score": bestv["select_score"],
+                      **({"kept_start": kept_start} if a.finetune_from is not None else {}),
+                      "val_cell_half": bestv["cell_half_top1"],
                       "val_card": bestv["card_top1"], "v3val_cell_half": bestv["v3val"].get("cell_half_top1"),
                       "v3val_card": bestv["v3val"].get("card_top1"), "v3val_gate_bal": bestv["v3val"].get("gate_bal_acc"),
                       "train_cell_half": ev_tr["cell_half_top1"], "n_params": n_params}))

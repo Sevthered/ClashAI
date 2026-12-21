@@ -379,6 +379,13 @@ def v3val_tags(npz: Path = V3VAL_NPZ) -> set[str]:
     return {str(t) for t in z["tags"][np.unique(z["rep"][z["split"] == 1])]}
 
 
+def tags_digest(tags) -> str:
+    """sha256 of a replay-tag set (order-free): recorded in the dataset meta as ``v3val_tags_sha256`` so a fine-tune
+    can check its validation split rule matches its parent's (train_gen.finetune_init); the split itself is unchanged."""
+    import hashlib
+    return hashlib.sha256("\n".join(sorted(str(t) for t in tags)).encode()).hexdigest()
+
+
 def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int = 0, workers: int = 4,
           wait_stride: int = 40, play_window: int = 20, val_pct: int = 10, v3val_npz: Path = V3VAL_NPZ,
           shift_ticks: int = 0, feature_version: int = 1, ref_deck: str = "icebow", only_ref: bool = False,
@@ -530,7 +537,8 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
     meta = {
         "kind": "generalist", "corpora": [str(c) for c in corpora], "files_seen": len(files), "replays": len(tags),
         "failed": failed, "grid": grid, "wait_stride": wait_stride, "play_window": play_window, "val_pct": val_pct,
-        "shift_ticks": shift_ticks, "v3val_npz": str(v3val_npz), "v3val_tags": len(keep_val), "F": F, "S": S, "PAST_K": PAST_K,
+        "shift_ticks": shift_ticks, "v3val_npz": str(v3val_npz), "v3val_tags": len(keep_val),
+        "v3val_tags_sha256": tags_digest(keep_val), "F": F, "S": S, "PAST_K": PAST_K,
         "ref_deck": ref_deck, "only_ref": only_ref, "vocab_from": str(vocab_from) if vocab_from is not None else None,
         "skipped": dict(skipped),
         "sc_zeroed_cols": [SC_SLOT_COLS.start, SC_SLOT_COLS.stop],
