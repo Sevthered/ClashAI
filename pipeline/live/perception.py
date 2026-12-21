@@ -42,6 +42,8 @@ TIMER_BOX = (304, 22, 368, 59)
 TOWER_DY = (0, -2, -4, -6, -8, -10, -12, -14, -16, -18, -20, 2, 4)   # 2-px steps: the enemy king's 4824 sits at -6;
 # at -8 it reads "484" at conf 0.81-0.91 and the old 4-px search locked there (13 of 28 matches of auto23, 2026-12-21)
 TOWER_KEEP_CONF = 0.95                      # a read at the remembered height below this re-searches every height
+TOWER_BLANK_EVERY = 4                       # a BLANK read (unhit king, rubble) re-searches only every Nth call: it
+# was the bulk of the cost (tower reads 37 -> 62 ms a frame on auto23 when every blank re-searched)
 MIN_TOWER_HP = 20       # a shifted box could catch a level badge (9..15); no standing tower reads below this
 UNIT_VIEW_BOX = (8, 33, 360, 513)
 # TOWER order of the obs contract: my K, my L, my R, opp K, opp L, opp R
@@ -245,6 +247,8 @@ class Perception:
         dys = getattr(self, "_tower_dy", None)
         if dys is None:
             dys = self._tower_dy = [0] * len(TOWER_BOXES)
+            self._tower_calls = 0
+        self._tower_calls += 1
         out = []
         boxes = [(l, t + dy, r, b + dy) for (l, t, r, b), dy in zip(TOWER_BOXES, dys)]
         first = self._digits(self.hp_m, [crop(ref, bx) for bx in boxes], "0123456789")
@@ -255,6 +259,8 @@ class Perception:
             if text and conf >= TOWER_KEEP_CONF and int(text) >= MIN_TOWER_HP:
                 out[i] = int(text)
                 continue
+            if not text and self._tower_calls % TOWER_BLANK_EVERY != 1:
+                continue                                    # blank: searched again on a later call
             retry.append(i)
             l, t, r, b = TOWER_BOXES[i]
             for dy in TOWER_DY:
