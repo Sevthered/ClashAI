@@ -222,7 +222,11 @@ class LivePolicy:
             d.x, d.y = float(np.clip(nx / 18, 0, 1)), float(np.clip(ny / 32, 0, 1))
             moved += 1
             big = max(big, float(np.hypot(nx - x, ny - y)))
-        self.prev_enemy = [(t, d.bab, x, y) for d, x, y in cur]   # the MEASURED positions, not the led ones
+        # the MEASURED positions, not the led ones; an enemy missed on this read keeps its last one for 1.5 s (match 14,
+        # 9.5 s: Wall Breakers missed for one read -> no velocity, no lead, and the Log landed behind them)
+        kept = [p for p in prev if not any(p[1] == d.bab and np.hypot(x - p[2], y - p[3]) <= VEL_MATCH_R + 1.5
+                                           for d, x, y in cur)]
+        self.prev_enemy = [(t, d.bab, x, y) for d, x, y in cur] + kept
         return {"moved": moved, "max_tiles": round(big, 2)}
 
     def coast(self, reads, hold: bool = True) -> int:
@@ -350,6 +354,11 @@ class LivePolicy:
             card0 = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
             if rule == "threat" and card0 == "fireball":
                 x, y = threat[0] / 18, threat[1] / 32            # the building itself, not the model's cell
+            if card0 == "the_log" and self.log_guard:
+                y2 = log_aim_y(reads.units, x * 18, y * 32, self.flying) / 32
+                if y2 > y:
+                    d["log_aim_from"] = round(y * 32, 2)
+                    y = y2
             x, y = snap_tap(card0, x, y)
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
             d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
@@ -359,6 +368,17 @@ class LivePolicy:
 # The Log rolls ~10 tiles from where it lands toward the enemy side, 3.9 tiles wide, and hits only ground units and
 # buildings. Matches 2-9: of 54 Logs, 2 went at air-only swarms (5 Minions) and 13 at lanes with no enemy read at all.
 LOG_HALF_W, LOG_RANGE, LOG_BACK = 2.5, 11.0, 1.0
+# Match 14 (10 s): the Log landed at y 17.5 while two Wall Breakers were already at ~18.5 (it rolls AWAY from me): put
+# it LOG_BEHIND tiles on my side of the deepest ground target in its path (positions already led), never shallower.
+LOG_BEHIND, LOG_SLIP = 0.5, 3.0     # only targets up to LOG_SLIP tiles behind the chosen spot pull the Log back
+
+
+def log_aim_y(units, tx: float, ty: float, flying: dict) -> float:
+    """Tiles from the top to land the Log at: ``ty``, or deeper so the deepest enemy ground unit in its path
+    (|x - tx| <= LOG_HALF_W, from ``ty`` - LOG_RANGE down) is LOG_BEHIND tiles in front of it."""
+    ys = [u.y * 32 for u in units if u.side == 1 and not flying.get(u.bab, False) and abs(u.x * 18 - tx) <= LOG_HALF_W
+          and ty - LOG_RANGE <= u.y * 32 <= ty + LOG_SLIP]
+    return float(min(31.5, max([ty] + [y + LOG_BEHIND for y in ys])))
 
 
 def log_has_target(units, tx: float, ty: float, flying: dict) -> bool:
