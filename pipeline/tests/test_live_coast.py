@@ -73,3 +73,18 @@ def test_my_units_are_never_held():
     pol.coast(_reads(10.0, [_det("knight", 3.5, 20.0, side=0)]))
     r = _reads(10.5, [])
     assert pol.coast(r) == 0 and r.units == []
+
+
+def test_a_track_survives_the_gap_after_a_play():
+    """Review 2026-12-21: the confirm wait after a tap leaves 0.85-2 s between reads, over COAST_S; every track and
+    hit count was dropped after every play."""
+    pol = _pol()
+    pol.coast(_reads(10.0, [_det("hog_rider", 3.5, 14.0)]))
+    pol.coast(_reads(10.5, [_det("hog_rider", 3.5, 15.0)]))
+    r = _reads(12.3, [_det("hog_rider", 3.5, 17.0)])              # 1.8 s later (an unconfirmed play)
+    pol.coast(r)
+    assert r.units[0].hits == 3
+    r = _reads(14.0, [])                                           # then one missed read: held
+    assert pol.coast(r) == 1
+    r = _reads(15.0, [])                                           # a second miss: dropped
+    assert pol.coast(r) == 0

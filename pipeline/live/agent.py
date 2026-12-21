@@ -43,10 +43,17 @@ CORNER_CARDS = frozenset({"tesla"})          # placed on tile corners in the rep
 # reads, the two-read hand check, ~0.2 s tap-to-game). Without it Tesla went down after Hogs / Rams had crossed
 # (matches 2-6). Enemy units are moved along their own measured velocity by LEAD_S; MAX_SPEED (tiles/s, BuildABot
 # unit_tracker) caps a velocity from a mismatched pair; a unit seen once has no velocity and stays put.
-LEAD_S, MAX_SPEED, VEL_MATCH_R = 0.5, 3.0, 2.0    # R2 review: lead = the measured frame-to-tap delay, ~0.3-0.5 s
+# 1.3 s from 2026-12-21 (owner): the sim's live config, where the policy was scored, decides on the board advanced 26
+# ticks (search_s0 live_cfg extrapolate_ticks 26 = action_delay_ticks 26); sim arm A7 (delay 1.5 s, lead 0.5 s) cost
+# 14.5 points vs A8 (lead matched) +0.5; a Log goes solid +1.2-1.8 s after its decision frame (match 14). Offline on
+# auto23 m11: 92% of play/wait calls unchanged vs 0.5, same card in 60/68 plays. Was 0.5 (frame-to-tap only).
+LEAD_S, MAX_SPEED, VEL_MATCH_R = 1.3, 3.0, 2.0
 # My own building can fire the detector's ENEMY channel (match 1: my X-Bow at tile (2.6, 20) read as theirs): an enemy
 # detection of a unit my cards make, within OWN_PLAY_R tiles of where I played that card in the last OWN_PLAY_S, is mine.
 OWN_PLAY_R, OWN_PLAY_S = 2.0, 40.0
+# ... but only my BUILDINGS stay put that long; a troop walks off its spot, and an enemy Knight / Archers / Skeletons
+# reaching where I played mine within 40 s was flipped to mine (review 2026-12-21): troops get OWN_TROOP_S.
+OWN_TROOP_S, OWN_BUILDINGS = 4.0, frozenset({"x_bow", "tesla"})
 # Detector dropouts (match 11, 2:15: Sparky + Hunter at the left bridge missed for the one read the model chose on, so
 # it Logged a Skeleton instead): an enemy detection not re-read is held at its last (led) position for COAST_S, i.e.
 # through ONE missed read at the 0.5 s cadence (BuildABot unit_tracker coasts 0.6 s); a re-read is a same-name
@@ -54,7 +61,11 @@ OWN_PLAY_R, OWN_PLAY_S = 2.0, 40.0
 # Match 13 held up to 7 one-read junk detections (elixir golems, phoenix egg, Goblinstein): only a detection read on
 # COAST_HITS reads running is held (BuildABot CONFIRM_HITS 2).
 COAST_S, COAST_R, COAST_HITS = 0.75, 3.0, 2
+# A hold is ONE missed read, not a time: after a play the confirm wait leaves 0.85-2 s between reads (review
+# 2026-12-21), which wiped every track and every lead velocity. GAP_S bounds how old that previous read may be.
+GAP_S = 2.5
 PRINCESS_FULL_FALLBACK, KING_PER_PRINCESS = 3052.0, 4824.0 / 3052.0   # level 11 HP; king / princess ratio
+MY_KING_FULL = 4824.0      # this account's King (battle log 2026-12-21); its princesses are 2534, another level
 
 
 def snap_tap(card: str, x: float, y: float) -> tuple[float, float]:
@@ -77,23 +88,43 @@ class MatchClock:
     def __init__(self):
         self.reset()
 
+    # A timer read far from where the clock should be (review 2026-12-21: "+1:40" in overtime read as "1:40" moves t
+    # from 200 to 80; every consumer then loses its history) is taken only once JUMP_CONFIRM reads running agree on it.
+    JUMP_S, JUMP_CONFIRM = 3.0, 3
+
     def reset(self) -> None:
         self.shown: Optional[float] = None
         self.since: float = 0.0
+        self.cand: Optional[tuple[float, float]] = None     # (t_sec, host) of an unconfirmed jump
+        self.cand_n = 0
 
     def __call__(self, t_sec: float, host: float) -> float:
+        if self.shown is not None and t_sec != self.shown:
+            if abs(float(t_sec) - (self.shown + float(host) - self.since)) > self.JUMP_S:
+                c = self.cand
+                if c is not None and abs(float(t_sec) - (c[0] + float(host) - c[1])) <= 1.5:
+                    self.cand_n += 1
+                else:
+                    self.cand, self.cand_n = (float(t_sec), float(host)), 1
+                if self.cand_n < self.JUMP_CONFIRM:
+                    t_sec = self.shown                          # hold the clock: one misread is not a jump
+            else:
+                self.cand, self.cand_n = None, 0
         if self.shown is None or t_sec != self.shown:
+            self.cand, self.cand_n = None, 0
             self.shown, self.since = float(t_sec), float(host)
         return min(self.shown, self.shown - 1.0 + (float(host) - self.since)) if self.shown > 0 else self.shown
 
 
 class TowerTracker:
-    """Tower HP fractions from noisy digit reads: max HP = the first reading of each tower (a king shows no number
-    until hit: its max = princess max x 4824/3052, same level); a lower reading is taken at once; a HIGHER one only
-    once readings above the current value have held for ``recover_s`` (BuildABot HPFilter's RECOVER_SECONDS: a misread
-    low value, or a wrong rubble call, is undone; match 3 of 2026-12-21 kept a princess at 0 while it read 2572); a
-    missing read keeps the last value; a princess unread for ``rubble_s`` after being damaged below ``rubble_frac``
-    counts as destroyed (0)."""
+    """Tower HP fractions from noisy digit reads. Max HP: both princesses of a side are the same level, so each
+    takes the larger of the two sides' first readings (review 2026-12-21: a first misread, 352 for 3052, or a first
+    read after damage, froze a tower at 100% all match); a reading above the max that holds for ``recover_s`` raises
+    it. A king shows no number until hit: until it reads, its max is re-derived from its side's princess max x
+    4824/3052 (same level). A lower reading is taken at once; a HIGHER one only once readings above the current value
+    have held for ``recover_s`` (BuildABot HPFilter's RECOVER_SECONDS: a misread low value, or a wrong rubble call, is
+    undone; match 3 of 2026-12-21 kept a princess at 0 while it read 2572); a missing read keeps the last value; a
+    princess unread for ``rubble_s`` after being damaged below ``rubble_frac`` counts as destroyed (0)."""
 
     # A drop bigger than this needs the NEXT reading to agree (within BIG_DROP_AGREE) before it is taken (BuildABot
     # HPFilter BIG_DROP): match 6 of 2026-12-21 read one tower as 2726 and 276 alternately (a dropped digit) and held
@@ -101,13 +132,20 @@ class TowerTracker:
     BIG_DROP, BIG_DROP_AGREE = 1000.0, 0.03
     MAX_HP = 7500.0                       # a read above this is a misread (match 6 read 23534); king ~7032 at level 15
 
-    def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0):
+    # A standing princess always shows its HP: one read before and then unread for RUBBLE_LONG_S is rubble whatever
+    # its last value (auto23 matches 3 and 7: my princess fell from 1775 / 1456 in one burst and was fed as alive at
+    # ~70% for two minutes). A later reading still undoes the call (recover_s).
+    RUBBLE_LONG_S = 4.0
+
+    def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0,
+                 my_king_max: Optional[float] = None):
         self.pending_low: list[Optional[float]] = [None] * 6
         self.max = [None] * 6
         self.cur: list[Optional[float]] = [None] * 6
         self.unread_since: list[Optional[float]] = [None] * 6
         self.higher_since: list[Optional[float]] = [None] * 6
         self.rubble_s, self.rubble_frac, self.recover_s = rubble_s, rubble_frac, recover_s
+        self.my_king_max = my_king_max          # my own King's full HP when known (my princesses are another level)
 
     @staticmethod
     def dropped_digit(v: float, ref: Optional[float]) -> bool:
@@ -116,10 +154,12 @@ class TowerTracker:
         if ref is None:
             return False
         s, r = str(int(v)), str(int(round(ref)))
-        return len(r) == len(s) + 1 and any(r[:k] + r[k + 1:] == s for k in range(len(r)))
+        # a dropped leading digit can leave a leading zero: 1052 -> "052" reads 52 (auto23 match 16)
+        return any((r[:k] + r[k + 1:]).lstrip("0") == s for k in range(len(r))) and len(r) > len(s)
 
     def update(self, hp: list[Optional[int]], now: float) -> tuple[list[Optional[float]], list[bool]]:
         for i, v in enumerate(hp):
+            raw = v                                          # digits were read: the tower stands, even if v is refused
             if v is not None and v > self.MAX_HP:
                 v = None
             if v is not None and i in (0, 3) and self.max[i] is not None and self.cur[i] is None \
@@ -146,23 +186,32 @@ class TowerTracker:
                 elif self.higher_since[i] is None:
                     self.pending_low[i] = None
                     self.higher_since[i] = now
-                elif now - self.higher_since[i] >= self.recover_s and v <= self.max[i]:
+                elif now - self.higher_since[i] >= self.recover_s:
                     self.cur[i] = float(v)
+                    self.max[i] = max(self.max[i], float(v))     # a first read below the real max (damage, misread)
                     self.higher_since[i] = None
+                self.unread_since[i] = None
+            elif raw is not None:                            # a refused misread (2184 read as 284) is not rubble
                 self.unread_since[i] = None
             elif self.unread_since[i] is None:
                 self.unread_since[i] = now
-        for side in (0, 3):                                   # kings: derive max from a princess of that side
-            if self.max[side] is None:
-                pm = [self.max[j] for j in (side + 1, side + 2) if self.max[j] is not None]
-                self.max[side] = (max(pm) if pm else PRINCESS_FULL_FALLBACK) * KING_PER_PRINCESS
+        for side in (0, 3):
+            pm = [self.max[j] for j in (side + 1, side + 2) if self.max[j] is not None]
+            if pm:                                            # princesses of a side are one level: share the max
+                for j in (side + 1, side + 2):
+                    if self.max[j] is not None:
+                        self.max[j] = max(pm)
+            if self.cur[side] is None:                        # a king not read yet: max from its princesses
+                self.max[side] = ((self.my_king_max if side == 0 and self.my_king_max else None)
+                                  or (max(pm) if pm else PRINCESS_FULL_FALLBACK) * KING_PER_PRINCESS)
         frac, alive = [], []
         for i in range(6):
             m, c = self.max[i], self.cur[i]
             f = None if c is None else max(0.0, min(1.0, c / m))
             low = f if self.pending_low[i] is None else min(f if f is not None else 1.0, self.pending_low[i] / m)
-            gone = (i not in (0, 3) and low is not None and low < self.rubble_frac and self.unread_since[i] is not None
-                    and now - self.unread_since[i] >= self.rubble_s)
+            unread = None if self.unread_since[i] is None else now - self.unread_since[i]
+            gone = (i not in (0, 3) and unread is not None and low is not None
+                    and ((low < self.rubble_frac and unread >= self.rubble_s) or unread >= self.RUBBLE_LONG_S))
             if gone:
                 f, self.cur[i] = 0.0, 0.0
             frac.append(1.0 if (f is None and i in (0, 3)) else f)
@@ -207,12 +256,20 @@ class LivePolicy:
         self.speed = {u: v.get("speed") for u, v in game_data()["units"].items()}
         self.log_guard = True
 
+    def confirm(self) -> None:
+        """The last decision's tap was confirmed (or a dry / offline run): only now does a guard count it as answered
+        (review 2026-12-21: an unconfirmed or blocked tap used up a forced siege answer and muted the wincon guard)."""
+        for f in getattr(self, "_pending", []):
+            f()
+        self._pending = []
+
     def own_fix(self, reads) -> None:
         """In place: an ENEMY detection of a unit my cards make, within OWN_PLAY_R tiles of where I played that
         card in the last OWN_PLAY_S seconds, is mine (call once per read, before the board and the counter)."""
         t_now = float(reads.t_sec)
         card_of_slot = {sl: k for k, sl in self.slot_of_bab.items()}
-        recent = [(card_of_slot[sl], x, y) for tk, sl, x, y in self.done if t_now - tk / 20.0 <= OWN_PLAY_S]
+        recent = [(card_of_slot[sl], x, y) for tk, sl, x, y in self.done
+                  if 0.0 <= t_now - tk / 20.0 <= (OWN_PLAY_S if card_of_slot[sl] in OWN_BUILDINGS else OWN_TROOP_S)]
         for d in reads.units:
             if d.side == 1 and any(d.bab in self.units_of[c] and np.hypot((d.x - x) * 18, (d.y - y) * 32) <= OWN_PLAY_R
                                    for c, x, y in recent):
@@ -224,7 +281,7 @@ class LivePolicy:
         t = float(reads.t_sec)
         cur = [(d, d.x * 18, d.y * 32) for d in reads.units if d.side == 1]
         moved, big = 0, 0.0
-        prev = [p for p in self.prev_enemy if 0 < t - p[0] <= 1.5]
+        prev = [p for p in self.prev_enemy if 0 < t - p[0] <= GAP_S]
         for d, x, y in cur:
             d.y0 = y
             cands = [p for p in prev if p[1] == d.bab and np.hypot(x - p[2], y - p[3]) <= VEL_MATCH_R]
@@ -250,20 +307,21 @@ class LivePolicy:
 
     def coast(self, reads, hold: bool = True) -> int:
         """In place: set each enemy detection's ``hits`` (reads running it was seen on: a same-name enemy within
-        COAST_R tiles on the last read) and, with ``hold``, add to ``reads.units`` each enemy last read within COAST_S
-        seconds on COAST_HITS+ reads running that this read lacks, flagged ``held``; returns how many were held. Call
+        COAST_R tiles on the last read) and, with ``hold``, add to ``reads.units`` each enemy of the previous read (at
+        most GAP_S old, never itself held) seen on COAST_HITS+ reads running that this read lacks, flagged ``held``;
+        returns how many were held. Call
         after ``lead`` (positions held are the led ones) and after the opponent counter and the spell layer, which
         must see only real reads."""
         from dataclasses import replace
         t = float(reads.t_sec)
         cur = [d for d in reads.units if d.side == 1]
-        recent = [(t0, p) for t0, p in self.tracks if 0 < t - t0 <= COAST_S]
+        recent = [(t0, p) for t0, p in self.tracks if 0 < t - t0 <= GAP_S]
         near = lambda d, p: d.bab == p.bab and np.hypot((d.x - p.x) * 18, (d.y - p.y) * 32) <= COAST_R
         for d in cur:
             prev = [p for t0, p in recent if t0 < t and not p.held and near(d, p)]
             d.hits = 1 + max((p.hits for p in prev), default=0)
-        held = [(t0, p) for t0, p in recent
-                if hold and p.hits >= COAST_HITS and not any(near(d, p) for d in cur)]
+        held = [(t0, p) for t0, p in recent                 # never held twice: one missed read only
+                if hold and not p.held and p.hits >= COAST_HITS and not any(near(d, p) for d in cur)]
         self.tracks = [(t, replace(d, held=False)) for d in cur] + [(t0, replace(p, held=True)) for t0, p in held]
         reads.units.extend(replace(p, held=True) for _, p in held)
         return len(held)
@@ -276,7 +334,9 @@ class LivePolicy:
                 continue
             cls = OC._fold_evo(d.key)
             units.append(OC.Unit(cls, d.side, d.x, d.y, 1.0, None, None, 1.0))
-        spells = tuple(u for u in units if OC.vocab.is_spell(u.cls))
+        # training boards carry no spell tokens (compact frames hold no effects; review 2026-12-21): a spell-class
+        # detection (giant_snowball, ...) is dropped, not fed as an input the model never saw
+        spells = ()
         units = tuple(u for u in units if not OC.vocab.is_spell(u.cls))
         towers = []
         for i, (side, (kind, lane)) in enumerate([(s, kl) for s in (0, 1) for kl in OC.TOWER_ORDER]):
@@ -287,8 +347,15 @@ class LivePolicy:
         if reads.elixir is not None:
             self.last_elixir = int(reads.elixir)
         el = self.last_elixir if self.last_elixir is not None else 0   # R2: an unread elixir was fed as 0.5
-        hand = tuple(self.deck.card_ids[self.slot_of_bab[c]] if c else -1 for c in reads.hand)
-        nxt = self.deck.card_ids[self.slot_of_bab[reads.next_card]] if reads.next_card else -1
+        # an unread hand slot (22% of live decisions, review 2026-12-21) was fed as the pad card, which training
+        # almost never has: the model sees the slot's last read card instead. Playability still needs a fresh read.
+        mem = getattr(self, "hand_mem", None) or [None] * len(reads.hand)
+        names = [c or mem[i] for i, c in enumerate(reads.hand)]
+        self.hand_mem = [c or mem[i] for i, c in enumerate(reads.hand)]
+        nxt_name = reads.next_card or getattr(self, "next_mem", None)
+        self.next_mem = nxt_name
+        hand = tuple(self.deck.card_ids[self.slot_of_bab[c]] if c else -1 for c in names)
+        nxt = self.deck.card_ids[self.slot_of_bab[nxt_name]] if nxt_name else -1
         return OC.BoardState(source="live", t_sec=t, t_source="timer", double_elixir=dbl, overtime=ot,
                              my_elixir=min(10.0, float(el) + (0.5 if el < 10 else 0.0)),
                              my_elixir_exact=True, opp_elixir=float(opp_elixir),
@@ -314,6 +381,7 @@ class LivePolicy:
         from pipeline.model_v3 import cell_xy
         bs = self.board(reads, frac, alive, opp_elixir)
         tick = int(round(bs.t_sec * 20))
+        self._pending = []                       # guard bookkeeping, run by confirm() once the tap is confirmed
         tok, mask, sc = OC.to_tokens(bs, self.E.MAX_U)
         past = _past(self.done, tick)
         row = self.policy.row(tok, mask, sc, past, self.slot_card, self.slot_form)
@@ -364,7 +432,7 @@ class LivePolicy:
             card_w = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
             wx, wy, wr = G.wincon_spot(card_w, wth)
             d = dict(d, cell=self._cell_near(enc, d["slot"], wx, wy, wr))
-            self.wincon.answered(t_now, wth)
+            self._pending.append(lambda w=self.wincon, t=t_now, th=wth: w.answered(t, th))
         else:
             reserve = max(self.reserve, G.SIEGE_RESERVE if (self.siege_reserve and self.siege.seen_siege) else 0.0)
             if threat is None and reserve > 0:
@@ -378,8 +446,6 @@ class LivePolicy:
                 d = dict(d, why="reserve")
         if rule == "threat" and d["play"] and d["slot"] != self.slot_of_bab["fireball"]:
             d = dict(d, cell=self._cell_near(enc, d["slot"], threat[0], G.MY_HALF_Y + 0.5, G.ANSWER_R))
-        if d["play"] and threat is not None and answer[d["slot"]]:
-            self.siege.answered(t_now)
         guarded = None
         if self.log_guard and rule != "barrel" and d["play"] and d["slot"] == self.slot_of_bab["the_log"]:
             x0, y0 = cell_xy(d["cell"], self.grid)
@@ -410,8 +476,13 @@ class LivePolicy:
                     d["log_aim_from"] = round(y * 32, 2)
                     y = y2
             x, y = snap_tap(card0, x, y)
+            if threat is not None and answer[d["slot"]] and (
+                    card0 == "fireball" or np.hypot(x * 18 - threat[0], y * 32 - (G.MY_HALF_Y + 0.5)) <= G.ANSWER_R):
+                # an answer card in the siege lane (review 2026-12-21: a Knight played anywhere used up a forced answer)
+                self._pending.append(lambda sg=self.siege, t=t_now: sg.answered(t))
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
             d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
+            self.hand_mem[d["hand_pos"]] = None          # that slot gets a new card: no memory of the played one
         return d
 
 
@@ -510,31 +581,35 @@ def run_offline(a) -> int:
     from PIL import Image
     from .perception import Perception
     from .opp_plays import LiveOppElixir
-    perc, pol, towers, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), TowerTracker(), LiveOppElixir()
+    perc, pol, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir()
+    towers = TowerTracker(my_king_max=MY_KING_FULL)
     pol.lead_s = a.lead_s
     clock = MatchClock()
     from .barrel import BarrelWatch
     bw = BarrelWatch() if a.barrel_watch else None
     # record.py frames (frame_<i>_<ms>.png) or --save-frames JPEGs (f_<monotonic ms>.jpg)
     files = sorted(Path(a.frames).glob("frame_*.png")) or sorted(Path(a.frames).glob("f_*.jpg"))
-    plays = 0
+    plays, standing = 0, (True,) * 6
     with open(a.log, "w", encoding="utf-8") as log:
         for f in files[:: a.every]:
             now = int(f.stem.split("_")[-1]) / 1000.0
             img = np.asarray(Image.open(f).convert("RGB"))
-            r = perc.read(img)
+            r = perc.read(img, standing=standing)
             if not r.in_battle:
                 continue
             r.t_sec = clock(r.t_sec, now)
             frac, alive = towers.update(r.tower_hp, now)
+            standing = tuple(alive)
             pol.own_fix(r)
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
             bt = (bw.update(r.t_sec, img) or bw.skeleton_barrel(r.t_sec, r.units)) if bw is not None else None
             pol.lead(r)
             pol.coast(r, hold=a.coast)
             d = pol.decide(r, frac, alive, oe, barrel=bt)
-            if bw is not None and d.get("rule") == "barrel" and d["play"]:
-                bw.answered(r.t_sec)
+            if d["play"]:                                              # offline: every tap counts as confirmed
+                pol.confirm()
+                if bw is not None and d.get("rule") == "barrel":
+                    bw.answered(r.t_sec)
             plays += int(d["play"])
             if d["play"] and d.get("rule"):
                 print(f"   rule={d['rule']} threat={d.get('threat')}")
@@ -590,6 +665,7 @@ def run_live(a) -> int:
                       flush=True)
             saver = FrameSaver(src, a.save_frames, a.save_fps).start() if a.save_frames else None
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
+            standing = (True,) * 6          # the last tracker's alive flags: the unit reader masks only standing towers
             next_nav, idle_since, warned = 0.0, time.monotonic(), False
             from .menus import BATTLE_TAP, CLOSE_TAP, GIFT_TAP, NAUGHTY_TAP, NICE_TAP, STAY_TAP, ok_button, screen
             gift_tapped = False
@@ -604,7 +680,7 @@ def run_live(a) -> int:
                 fr = src.latest()
                 if fr is None:
                     continue
-                r = perc.read(fr.image)
+                r = perc.read(fr.image, standing=standing)
                 if not r.in_battle and a.auto_queue and now >= next_nav and fg.official():
                     scr = screen(fr.image)
                     more = not a.matches or matches + int(in_match) < a.matches
@@ -635,6 +711,7 @@ def run_live(a) -> int:
                 if not r.in_battle:
                     if in_match and now - last_battle > a.end_after_s:
                         in_match = False
+                        standing = (True,) * 6
                         matches += 1
                         print(f"match {matches} over (no timer for {a.end_after_s:.0f} s)", flush=True)
                         log.write(json.dumps({"event": "match_end", "n": matches, "time": time.time()}) + "\n")
@@ -652,11 +729,11 @@ def run_live(a) -> int:
                         log.flush()
                     continue
                 last_battle = idle_since = now
-                r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
                 if not in_match:
                     gift_tapped = False
-                    in_match, towers = True, TowerTracker()
+                    in_match, towers = True, TowerTracker(my_king_max=MY_KING_FULL)
                     pol.done, pol.prev_hand, pol.prev_enemy, pol.last_elixir = [], None, [], None
+                    pol.hand_mem, pol.next_mem = None, None
                     pol.tracks = []
                     pol.siege.reset()
                     if bw is not None:
@@ -669,7 +746,15 @@ def run_live(a) -> int:
                     perc.reset_towers()
                     print("match started", flush=True)
                     log.write(json.dumps({"event": "match_start", "time": time.time()}) + "\n")
+                    standing = (True,) * 6
+                    # review 2026-12-21: the first read of a match used the last match's tower heights and card memory
+                    # and seeded the new tracker's max; read this frame again on the fresh state
+                    r = perc.read(fr.image, standing=standing)
+                    if not r.in_battle:
+                        continue
+                r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
                 frac, alive = towers.update(r.tower_hp, now)
+                standing = tuple(alive)
                 pol.own_fix(r)
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
                 sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
@@ -677,13 +762,12 @@ def run_live(a) -> int:
                 led = pol.lead(r)                                   # after the counter / spells: they track measured
                 n_held = pol.coast(r, hold=a.coast)
                 d = pol.decide(r, frac, alive, oe, barrel=bt)
-                if bw is not None and d.get("rule") == "barrel" and d["play"]:
-                    bw.answered(r.t_sec)
                 rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                        "decision": d, "opp_cycle": opp.cycle.state(),
                        "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
                 if d["play"] and not a.dry_run and not fg.official():
                     rec["foreground_block"] = fg.pkg                 # decided, never tapped: not the official app
+                    pol._pending = []
                     print(f"t={r.t_sec:.0f} not tapping: foreground {fg.pkg!r}", flush=True)
                 elif d["play"] and not a.dry_run:
                     pos = d["hand_pos"]
@@ -703,7 +787,14 @@ def run_live(a) -> int:
                     rec["accepted"] = ok
                     if ok:
                         pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))
+                        pol.confirm()
+                        if bw is not None and d.get("rule") == "barrel":
+                            bw.answered(r.t_sec)
                     next_t = time.monotonic() + a.decide_every
+                elif d["play"]:                                      # dry run: as if the tap took
+                    pol.confirm()
+                    if bw is not None and d.get("rule") == "barrel":
+                        bw.answered(r.t_sec)
                 log.write(json.dumps(rec) + "\n")
                 log.flush()
                 if d["play"]:
