@@ -825,8 +825,12 @@ def run_live(a) -> int:
                         if f2 is None or f2.index == fr.index:
                             continue
                         h2, _, _ = perc.read_cards(to_ref(f2.image))
-                        if h2[pos] is not None and h2[pos] != d["card"]:   # an unread slot is not a played card
+                        # a played card's slot reads BLANK for ~1.3 s before the next card slides in (auto25 frames,
+                        # 4 plays), so blank is the accept signal; a whole-hand blank read is not (review 2026-12-21)
+                        others = sum(h2[j] is not None for j in range(len(h2)) if j != pos)
+                        if h2[pos] != d["card"] and others >= 2:
                             ok = True
+                            rec["confirm_hand"] = list(h2)
                             break
                     rec["accepted"] = ok
                     if ok:
