@@ -184,6 +184,50 @@ def open_lanes(frac, alive) -> list[str]:
     return [lane for lane, i in (("L", 1), ("R", 2)) if not alive[i] or (frac[i] is not None and frac[i] <= 0)]
 
 
+class FrameSaver:
+    """Background thread: the latest phone frame as JPEG every 1 / fps seconds into ``out`` (validation data for the
+    spell layer, research D8: 4 fps). File name = host monotonic ms, the same clock as the decision log's t_host."""
+
+    def __init__(self, src, out: Path, fps: float = 4.0, quality: int = 90):
+        import threading
+        self.src, self.out, self.dt, self.q = src, Path(out), 1.0 / fps, quality
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.stop_ev = threading.Event()
+        self.n = 0
+        self.th = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> "FrameSaver":
+        self.th.start()
+        return self
+
+    def _run(self) -> None:
+        from PIL import Image
+        last = -1
+        while not self.stop_ev.wait(self.dt):
+            fr = self.src.latest()
+            if fr is None or fr.index == last:
+                continue
+            last = fr.index
+            Image.fromarray(fr.image).save(self.out / f"f_{int(time.monotonic() * 1000):012d}.jpg", quality=self.q)
+            self.n += 1
+
+    def stop(self) -> None:
+        self.stop_ev.set()
+        self.th.join(timeout=2)
+
+
+def my_casts(pol) -> list[tuple[float, str, float, float]]:
+    """My accepted plays as (t_sec, card, x, y) for the spell layer's own-action subtraction."""
+    card_of_slot = {sl: k for k, sl in pol.slot_of_bab.items()}
+    return [(tk / 20.0, card_of_slot[sl], x, y) for tk, sl, x, y in pol.done]
+
+
+def _spell_json(e) -> dict:
+    return {"t": e.t, "x": round(e.x * 18, 2), "y": round(e.y * 32, 2), "side": e.side, "signal": e.signal,
+            "cands": [c[0] for c in e.candidates][:5], "conf": e.conf,
+            "detail": {k: (float(v) if isinstance(v, (np.floating,)) else v) for k, v in e.detail.items()}}
+
+
 def _jsonable(r) -> dict:
     out = asdict(r)
     out["units"] = [[u["bab"], u["side"], round(u["x"] * 18, 2), round(u["y"] * 32, 2), round(u["score"], 2)]
@@ -227,7 +271,8 @@ def run_live(a) -> int:
     from .scrcpy_link import ScrcpyLink
     from pipeline import obs_contract as OC
     from .opp_plays import LiveOppElixir
-    perc, pol, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir()
+    from .spells import SpellInference
+    perc, pol, opp, spells = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir(), SpellInference()
     profile = load_device(a.device)
     warp = device_warp(profile, OC.load_deck("xbow30"))
     log = open(a.log, "a", encoding="utf-8")
@@ -242,6 +287,7 @@ def run_live(a) -> int:
                 print(f"stream is {src.stream_size}, expected 720x1280: run `adb shell wm size 720x1280` first")
                 return 2
             ctl = Controller(link.send, lambda: src.stream_size, profile, warp)
+            saver = FrameSaver(src, a.save_frames, a.save_fps).start() if a.save_frames else None
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
             print("waiting for a match (start it on the phone) ...", flush=True)
             while True:
@@ -269,13 +315,15 @@ def run_live(a) -> int:
                     in_match, towers = True, TowerTracker()
                     pol.done, pol.prev_hand = [], None
                     opp.reset()
+                    spells.reset()
                     print("match started", flush=True)
                     log.write(json.dumps({"event": "match_start", "time": time.time()}) + "\n")
                 frac, alive = towers.update(r.tower_hp, now)
                 pol.own_fix(r)
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
+                sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
                 d = pol.decide(r, frac, alive, oe)
-                rec = {"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
+                rec = {"spells": [_spell_json(e) for e in sp],"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                        "decision": d, "opp_cycle": opp.cycle.state(),
                        "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
                 if d["play"] and not a.dry_run:
@@ -307,6 +355,9 @@ def run_live(a) -> int:
         except KeyboardInterrupt:
             print("stopped")
         finally:
+            if a.save_frames and "saver" in locals() and saver is not None:
+                saver.stop()
+                print(f"saved {saver.n} frames -> {a.save_frames}", flush=True)
             src.stop()
             log.close()
     return 0
@@ -322,6 +373,8 @@ def main(argv=None) -> int:
     ap.add_argument("--matches", type=int, default=1, help="stop after this many matches (0 = run until Ctrl-C)")
     ap.add_argument("--device", default="mi9se_720x1280")
     ap.add_argument("--dry-run", action="store_true", help="decide and log, never tap")
+    ap.add_argument("--save-frames", type=Path, default=None, help="also save phone frames (JPEG) here, for labelling")
+    ap.add_argument("--save-fps", type=float, default=4.0)
     ap.add_argument("--no-opp-counter", dest="opp_counter", action="store_false",
                     help="feed the fixed opponent-elixir prior instead of the screen counter")
     ap.add_argument("--frames", type=Path, default=None, help="offline: run on record.py frames instead of the phone")
