@@ -24,7 +24,7 @@ decision logs, saved frames (4 fps), official battle log, IL_Replay_1115 human a
 3. **Humans almost never do it.** IL_Replay_1115, 6,552 player-matches with X-Bow. A lane counts as down from the
    first time that player deploys a troop/building in the enemy half on it (only possible once the tower fell;
    lower bound on knowledge). X-Bows after that: 196 own half other lane (71%), 61 pocket (22%), 20 own half same
-   dead lane (7%). Agent: 52-55% same dead lane, 3% pocket. VERIFIED (script in this folder's notes below).
+   dead lane (7%). Agent: 52-55% same dead lane, 3% pocket. VERIFIED (`human_xbow.py`).
 
 4. **The model, not the input.** Offline replay of the 29 X-Bow decisions with exactly one enemy princess down
    through the same checkpoint (`xbow_counterfactual.py`; top cell = played cell 29/29). Mean X-Bow cell mass:
