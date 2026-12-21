@@ -429,6 +429,8 @@ def main(argv=None) -> int:
     ap.add_argument("--init", type=Path, default=None, help="opp trainer: fine-tune from this checkpoint")
     ap.add_argument("--opp-oversample", default="", help="MASK.npy:K -- opp trainer: train rows where the bool mask (one entry "
                     "per data row) is set appear K times per epoch (absent = unchanged)")
+    ap.add_argument("--device", default="auto",
+                    help="auto (cuda if available, else cpu) | cpu | cuda | mps (Apple GPU; use --amp none)")
     ap.add_argument("--finetune-from", type=Path, default=None,
                     help="start from this generalist checkpoint (its d / layers / d_c; the dataset must share its "
                          "card_vocab: dataset_gen --vocab-from)")
@@ -495,7 +497,7 @@ def main(argv=None) -> int:
         print(json.dumps({"warning": f"dataset built with grid {meta.get('grid')!r}, training with {a.grid!r}"}))
     a.out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(a.seed); np.random.seed(a.seed)
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device)
     rng = np.random.default_rng(a.seed)
     tr_idx = np.where(arrs["split"] == 0)[0]
     if a.limit_rows and a.limit_rows < len(tr_idx):
