@@ -128,6 +128,71 @@ def label_landing(l: Landing, frames: Sequence[Path], warp, load) -> list[Flight
     return best
 
 
+# Detector-assisted labels (a20: frame differencing boxed banners, the Tesla range ring and stray movers on the
+# yellow arena, and barrel_v2 trained on those learned nothing). A label is a detector peak >= DET_THR in a wider
+# corridor (the barrel first rises ABOVE the king on screen) whose progress along the path does not go back; its box is
+# the frame-difference blob on that peak when the blob has a barrel's size, else a DET_BOX square.
+DET_THR, DET_CORRIDOR_PX, DET_MIN_PROG, DET_BOX = 0.4, 110.0, -0.15, 56
+BLOB_MIN, BLOB_MAX, BLOB_ON_PEAK_PX = 25, 100, 40
+
+
+def label_landing_det(l: Landing, frames: Sequence[Path], warp, load, detect) -> list[FlightBox]:
+    """As ``label_landing`` but from ``detect(img) -> [(x, y, score)]`` peaks (frame px), checked against the path."""
+    from scipy import ndimage
+    t_ms = [int(f.stem.split("_")[-1]) for f in frames]
+    end = l.t_host * 1000.0
+    sel = [f for f, t in zip(frames, t_ms) if end - WINDOW_S * 1000 <= t <= end + AFTER_S * 1000]
+    if len(sel) < 4:
+        return []
+    imgs = np.stack([load(f) for f in sel]).astype(np.int16)
+    med = np.median(imgs, axis=0)
+    fx, fy = warp.board_to_frame(l.x / 18.0, l.y / 32.0)
+    H, W = imgs.shape[1:3]
+    land = (fx * W, fy * H)
+    ax, ay = ENEMY_KING_PX
+    dx, dy = land[0] - ax, land[1] - ay
+    L2 = dx * dx + dy * dy
+    out: list[FlightBox] = []
+    for f, im in zip(sel, imgs):
+        best = None
+        for x, y, sc in detect(im.astype(np.uint8)):
+            if sc < DET_THR:
+                continue
+            t = ((x - ax) * dx + (y - ay) * dy) / L2
+            d = abs((x - ax) * dy - (y - ay) * dx) / np.sqrt(L2)
+            if not DET_MIN_PROG <= t <= 1.0 - END_SKIP or d > DET_CORRIDOR_PX:
+                continue
+            if best is None or sc > best[2]:
+                best = (x, y, sc, t)
+        if best is None:
+            continue
+        x, y, sc, t = best
+        box = (int(x - DET_BOX / 2), int(y - DET_BOX / 2), int(x + DET_BOX / 2), int(y + DET_BOX / 2))
+        diff = np.abs(im - med).max(axis=2) > DIFF_T
+        r = BLOB_ON_PEAK_PX + BLOB_MAX // 2
+        y0, y1, x0, x1 = max(0, int(y - r)), min(H, int(y + r)), max(0, int(x - r)), min(W, int(x + r))
+        lab, n = ndimage.label(diff[y0:y1, x0:x1])
+        for k in range(1, n + 1):
+            ys, xs = np.nonzero(lab == k)
+            bw, bh = xs.max() - xs.min(), ys.max() - ys.min()
+            cx, cy = x0 + xs.mean(), y0 + ys.mean()
+            if BLOB_MIN <= bw <= BLOB_MAX and BLOB_MIN <= bh <= BLOB_MAX and np.hypot(cx - x, cy - y) <= BLOB_ON_PEAK_PX:
+                box = (int(x0 + xs.min()), int(y0 + ys.min()), int(x0 + xs.max()), int(y0 + ys.max()))
+                break
+        t_rel = (int(f.stem.split("_")[-1]) - end) / 1000.0
+        out.append(FlightBox(f.name, l.kind, round(t_rel, 3), box, round(float(t), 3), int(sc * 1000)))
+    out.sort(key=lambda b: b.t_rel)
+    best_run: list[FlightBox] = []
+    for i in range(len(out)):
+        run = [out[i]]
+        for b in out[i + 1:]:
+            if b.progress >= run[-1].progress - 0.02:
+                run.append(b)
+        if len(run) > len(best_run):
+            best_run = run
+    return best_run
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--log", type=Path, required=True)
@@ -135,6 +200,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--montage", type=Path, default=None)
     ap.add_argument("--device", default="mi9se_720x1280")
+    ap.add_argument("--detector", type=Path, default=None,
+                    help="flight_det model.pt: label from its peaks on the path (detector-assisted) instead of differencing")
     a = ap.parse_args(argv)
     from PIL import Image, ImageDraw
     from pipeline import obs_contract as OC
@@ -143,10 +210,25 @@ def main(argv=None) -> int:
     rows = [json.loads(x) for x in a.log.read_text(encoding="utf-8").splitlines() if x.strip()]
     frames = sorted(a.frames.glob("f_*.jpg"))
     load = lambda p: np.asarray(Image.open(p).convert("RGB"))
+    detect = None
+    if a.detector is not None:
+        import torch
+        from pipeline.flight_det import make_model, peaks, to_input
+        net = make_model()
+        net.load_state_dict(torch.load(a.detector, map_location="cpu"))
+        net.eval()
+
+        def detect(img):
+            with torch.no_grad():
+                hm = torch.sigmoid(net(torch.from_numpy(to_input(img)[None])))[0, 0].numpy()
+            return peaks(hm, DET_THR)
     result = []
     tiles = []
     for l in landings(rows):
-        boxes = label_landing(l, frames, warp, load)
+        if l.kind == "barrel" and a.detector is not None:
+            boxes = label_landing_det(l, frames, warp, load, detect)
+        else:
+            boxes = label_landing(l, frames, warp, load)
         result.append({"landing": asdict(l), "boxes": [asdict(b) for b in boxes]})
         print(f"{l.kind} t={l.t_sec:.1f} at ({l.x:.1f},{l.y:.1f}): {len(boxes)} boxes "
               f"{[b.t_rel for b in boxes]}")

@@ -21,6 +21,12 @@ OK_BAND, OK_COL_FRAC, OK_MIN_W = (200, 1135, 700, 1200), 0.5, 80
 # brings "Leave the round? You haven't locked in!" with a green Stay (left) and a red Leave (right).
 GIFT_TAP = (645 / 720, 1165 / 1280)
 STAY_BOX, LEAVE_BOX, STAY_TAP = (120, 835, 310, 875), (410, 835, 600, 875), (215 / 720, 855 / 1280)
+# The gift box opens "Naughty or Nice? Will you share or take?" (6 s countdown): red Naughty (take) left, green Nice
+# (share) right. Operator's choice (2026-12-21): Naughty. Afterwards (or when time ran out: "Round canceled") the
+# panel has a blue Close button.
+NAUGHTY_BOX, NICE_BOX = (110, 1000, 330, 1080), (390, 1000, 610, 1080)
+NAUGHTY_TAP, NICE_TAP = (220 / 720, 1043 / 1280), (500 / 720, 1043 / 1280)
+CLOSE_BOX, CLOSE_TAP = (260, 1050, 460, 1110), (360 / 720, 1078 / 1280)
 
 
 def _frac(img: np.ndarray, box, test) -> float:
@@ -67,13 +73,17 @@ def _red(p):
 
 
 def screen(img: np.ndarray) -> str:
-    """'leave_popup' | 'menu' | 'result' | 'other' for a 720x1280 RGB frame."""
+    """'leave_popup' | 'gift_pick' | 'menu' | 'result' | 'gift_close' | 'other' for a 720x1280 RGB frame."""
     if img.shape[0] != 1280 or img.shape[1] != 720:
         return "other"
     if _frac(img, STAY_BOX, _green) >= MIN_FRAC and _frac(img, LEAVE_BOX, _red) >= MIN_FRAC:
         return "leave_popup"
+    if _frac(img, NAUGHTY_BOX, _red) >= MIN_FRAC and _frac(img, NICE_BOX, _green) >= MIN_FRAC:
+        return "gift_pick"
     if ok_button(img) is not None:
         return "result"
+    if _frac(img, CLOSE_BOX, _blue) >= 0.6:
+        return "gift_close"
     if _frac(img, BATTLE_BOX, _yellow) >= MIN_FRAC:
         return "menu"
     return "other"

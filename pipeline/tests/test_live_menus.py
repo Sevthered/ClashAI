@@ -38,3 +38,12 @@ def test_leave_round_popup():
     img = np.zeros((1280, 720, 3), np.uint8)
     img[820:890, 100:620] = np.asarray(Image.open(DATA / "menus_leave_popup.png").convert("RGB"))
     assert screen(img) == "leave_popup"
+
+
+def test_gift_pick_and_close_panels():
+    img = np.zeros((1280, 720, 3), np.uint8)
+    img[990:1090, 100:620] = np.asarray(Image.open(DATA / "menus_gift_pick.png").convert("RGB"))
+    assert screen(img) == "gift_pick"
+    img = np.zeros((1280, 720, 3), np.uint8)
+    img[1040:1120, 200:520] = np.asarray(Image.open(DATA / "menus_gift_close.png").convert("RGB"))
+    assert screen(img) == "gift_close"

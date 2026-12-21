@@ -575,7 +575,7 @@ def run_live(a) -> int:
             saver = FrameSaver(src, a.save_frames, a.save_fps).start() if a.save_frames else None
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
             next_nav, idle_since, warned = 0.0, time.monotonic(), False
-            from .menus import BATTLE_TAP, GIFT_TAP, STAY_TAP, ok_button, screen
+            from .menus import BATTLE_TAP, CLOSE_TAP, GIFT_TAP, NAUGHTY_TAP, NICE_TAP, STAY_TAP, ok_button, screen
             gift_tapped = False
             print("auto-queue: OK on the result screen, Battle on the menu" if a.auto_queue
                   else "waiting for a match (start it on the phone) ...", flush=True)
@@ -594,9 +594,14 @@ def run_live(a) -> int:
                     more = not a.matches or matches + int(in_match) < a.matches
                     act = None
                     if scr == "leave_popup":                   # never leave the Gift Tokens round: Stay
-                        act, tap, wait = "Stay", STAY_TAP, 2.0
-                    elif scr == "result" and not gift_tapped:  # pick the gift first (operator: lock in the tokens)
-                        act, tap, wait = "gift box", GIFT_TAP, 5.0
+                        act, tap, wait = "Stay", STAY_TAP, 1.5
+                    elif scr == "gift_pick" and a.gift_pick != "skip":   # operator's choice, inside the 6 s window
+                        act, tap, wait = a.gift_pick.capitalize(), (NAUGHTY_TAP if a.gift_pick == "naughty"
+                                                                    else NICE_TAP), 2.0
+                    elif scr == "gift_close":
+                        act, tap, wait = "Close", CLOSE_TAP, 1.5
+                    elif scr == "result" and not gift_tapped and a.gift_pick != "skip":   # pick the gift first
+                        act, tap, wait = "gift box", GIFT_TAP, 1.0
                         gift_tapped = True
                     elif scr == "result":
                         act, tap, wait = "OK", ok_button(fr.image), 3.0
@@ -707,6 +712,8 @@ def main(argv=None) -> int:
                     help="let the model play The Log with no enemy ground unit in its path")
     ap.add_argument("--auto-queue", action="store_true",
                     help="tap OK on the result screen and Battle on the main menu (official app only) between matches")
+    ap.add_argument("--gift-pick", choices=("naughty", "nice", "skip"), default="naughty",
+                    help="Gift Tokens 'Naughty or Nice?' after a match (operator's choice 2026-12-21: naughty)")
     ap.add_argument("--no-barrel-watch", dest="barrel_watch", action="store_false",
                     help="do not run the Goblin Barrel in-flight detector (models/flight/barrel_v1)")
     ap.add_argument("--no-wincon-guard", dest="wincon_guard", action="store_false",
