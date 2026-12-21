@@ -38,9 +38,12 @@ TOWER_CLEAR = 5.0                # tiles from the tower footprint: an enemy unit
 NEAR_S = 2.0
 GONE_S = 1.5                     # a vanished track must stay gone this long to count as a death
 SAME_READ_S = 0.6                # deaths this close in time are one group
-MIN_GROUP = 2
+# Match 8 of 2026-12-21, checked frame by frame: the 3 group events it logged with MIN_GROUP 2 / SPLASH_NEAR 5 were all
+# false (a skirmish, troops fighting at a tower, my own Electro Spirit chain; no opponent spell in sight). Raised to a
+# swarm wiped at once with no enemy unit within 7 tiles; still logging only.
+MIN_GROUP = 4
 MAX_SPREAD = 3.0                 # tiles: the largest damaging spell radius (3.5) less detector jitter
-SPLASH_NEAR = 5.0                # tiles: an enemy unit this close (last NEAR_S) can be the killer: no event
+SPLASH_NEAR = 7.0                # tiles: an enemy unit this close (last NEAR_S) can be the killer: no event
 # spells that KILL (a group-death cause); Tornado, Freeze, Rage, Clone, Mirror, Vines, Heal do not
 KILLING = frozenset({"zap", "arrows", "the_log", "fireball", "rocket", "lightning", "poison", "earthquake",
                      "giant_snowball", "barbarian_barrel", "void", "goblin_curse"})

@@ -84,14 +84,15 @@ def swarm(t_die, xs, enemy=()):
 
 
 def test_a_swarm_dying_together_with_no_enemy_near_is_a_spell():
-    ev = run(SpellInference(), swarm(22.0, [8.0, 8.8, 9.5]))
-    assert len(ev) == 1 and ev[0].signal == "group" and ev[0].detail["n"] == 3
+    ev = run(SpellInference(), swarm(22.0, [8.0, 8.6, 9.2, 9.8]))
+    assert len(ev) == 1 and ev[0].signal == "group" and ev[0].detail["n"] == 4
+    assert run(SpellInference(), swarm(22.0, [8.0, 8.8, 9.5])) == []     # three is no longer enough
     assert all(c in ("zap", "arrows", "the_log", "fireball", "rocket", "lightning", "poison", "earthquake",
                      "giant_snowball", "barbarian_barrel", "void", "goblin_curse") for c, _ in ev[0].candidates)
 
 
 def test_a_swarm_killed_next_to_an_enemy_troop_is_not_a_spell():
-    ev = run(SpellInference(), swarm(22.0, [8.0, 8.8, 9.5], enemy=[tiles("valkyrie", 1, 9.0, 15.0)]))
+    ev = run(SpellInference(), swarm(22.0, [8.0, 8.6, 9.2, 9.8], enemy=[tiles("valkyrie", 1, 9.0, 12.0)]))
     assert ev == []
 
 
