@@ -38,6 +38,9 @@ ELIXIR_NUMBER_BOX = (100, 618, 132, 646)
 # BuildABot's box is (304, 31, 368, 68); on the Mi 9 SE at 720x1280 the timer model reads nothing there and reads
 # every sampled frame (2:31 .. 0:05, +1:50) with the box 9 px higher (measured 2026-12-21 over offsets -20..0)
 TIMER_BOX = (304, 22, 368, 59)
+# vertical shifts (reference px) tried for a tower whose HP does not read at the box: arenas draw it at different heights
+TOWER_DY = (0, -4, -8, -12, 4)
+MIN_TOWER_HP = 20       # a shifted box could catch a level badge (9..15); no standing tower reads below this
 UNIT_VIEW_BOX = (8, 33, 360, 513)
 # TOWER order of the obs contract: my K, my L, my R, opp K, opp L, opp R
 TOWER_BOXES = [(147, 488, 221, 520), (65, 400, 129, 432), (245, 400, 309, 432),
@@ -228,10 +231,35 @@ class Perception:
         return None
 
     def read_towers(self, ref: np.ndarray) -> list[Optional[int]]:
+        """Each tower's HP. The HP sits higher in some arenas (BuildABot: "the bars sit a little higher in some arenas";
+        match 11 of 2026-12-21: the enemy princesses' digits were drawn just above the box, so every read came back
+        empty and the policy saw full towers all match). A tower is read at its last good height first; when that
+        is not a confident read, every height in TOWER_DY is tried and the most confident read wins and is kept."""
+        dys = getattr(self, "_tower_dy", None)
+        if dys is None:
+            dys = self._tower_dy = [0] * len(TOWER_BOXES)
         out = []
-        for text, conf in self._digits(self.hp_m, [crop(ref, b) for b in TOWER_BOXES], "0123456789"):
-            out.append(int(text) if text and conf >= DIGIT_MIN_CONF else None)
+        boxes = [(l, t + dy, r, b + dy) for (l, t, r, b), dy in zip(TOWER_BOXES, dys)]
+        first = self._digits(self.hp_m, [crop(ref, bx) for bx in boxes], "0123456789")
+        for i, (text, conf) in enumerate(first):
+            if text and conf >= DIGIT_MIN_CONF and int(text) >= MIN_TOWER_HP:
+                out.append(int(text))
+                continue
+            l, t, r, b = TOWER_BOXES[i]
+            tries = [dy for dy in TOWER_DY if dy != dys[i]]
+            res = self._digits(self.hp_m, [crop(ref, (l, max(0, t + dy), r, b + dy)) for dy in tries], "0123456789")
+            best = max(((c, tx, dy) for (tx, c), dy in zip(res, tries)
+                        if tx and c >= DIGIT_MIN_CONF and int(tx) >= MIN_TOWER_HP), default=None)
+            if best is None:
+                out.append(None)
+            else:
+                self._tower_dy[i] = best[2]
+                out.append(int(best[1]))
         return out
+
+    def reset_towers(self) -> None:
+        """Forget the per-tower read heights (a new match may be in another arena)."""
+        self._tower_dy = None
 
     # ---------------------------------------------------------------- cards
     def read_cards(self, ref: np.ndarray) -> tuple[list[Optional[str]], list[bool], Optional[str]]:

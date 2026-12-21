@@ -440,6 +440,7 @@ def run_live(a) -> int:
                     spells.reset()
                     clock.reset()
                     perc._last_cards = None
+                    perc.reset_towers()
                     print("match started", flush=True)
                     log.write(json.dumps({"event": "match_start", "time": time.time()}) + "\n")
                 frac, alive = towers.update(r.tower_hp, now)
