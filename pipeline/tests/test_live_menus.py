@@ -1,0 +1,25 @@
+"""menus.screen on real 2026-12-21 frames (rows 960-1200, columns 260-460 kept as fixtures, padded back to 720x1280)."""
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from pipeline.live.menus import screen
+
+DATA = Path(__file__).parent / "data"
+
+
+def _frame(name):
+    img = np.zeros((1280, 720, 3), np.uint8)
+    img[960:1200, 260:460] = np.asarray(Image.open(DATA / f"menus_{name}.png").convert("RGB"))
+    return img
+
+
+def test_three_screens():
+    assert screen(_frame("menu")) == "menu"
+    assert screen(_frame("result")) == "result"
+    assert screen(_frame("battle")) == "other"
+
+
+def test_wrong_size_is_other():
+    assert screen(np.zeros((640, 360, 3), np.uint8)) == "other"

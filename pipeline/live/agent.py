@@ -533,7 +533,10 @@ def run_live(a) -> int:
                       flush=True)
             saver = FrameSaver(src, a.save_frames, a.save_fps).start() if a.save_frames else None
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
-            print("waiting for a match (start it on the phone) ...", flush=True)
+            next_nav, idle_since, warned = 0.0, time.monotonic(), False
+            from .menus import BATTLE_TAP, OK_TAP, screen
+            print("auto-queue: OK on the result screen, Battle on the menu" if a.auto_queue
+                  else "waiting for a match (start it on the phone) ...", flush=True)
             while True:
                 now = time.monotonic()
                 if now < next_t:
@@ -544,6 +547,18 @@ def run_live(a) -> int:
                 if fr is None:
                     continue
                 r = perc.read(fr.image)
+                if not r.in_battle and a.auto_queue and now >= next_nav and fg.official():
+                    scr = screen(fr.image)
+                    more = not a.matches or matches + int(in_match) < a.matches
+                    if scr == "result" or (scr == "menu" and more and not in_match):
+                        ctl.tap_frame(*(OK_TAP if scr == "result" else BATTLE_TAP))
+                        next_nav, idle_since, warned = now + (3.0 if scr == "result" else 6.0), now, False
+                        print(f"auto-queue: {scr} -> tap {'OK' if scr == 'result' else 'Battle'}", flush=True)
+                        log.write(json.dumps({"event": "nav", "screen": scr, "time": time.time()}) + "\n")
+                        log.flush()
+                    elif now - idle_since > 120 and not warned:
+                        warned = True
+                        print("auto-queue: no battle, menu or result screen for 120 s (popup?) -- waiting", flush=True)
                 if not r.in_battle:
                     if in_match and now - last_battle > a.end_after_s:
                         in_match = False
@@ -554,7 +569,7 @@ def run_live(a) -> int:
                         if a.matches and matches >= a.matches:
                             return 0
                     continue
-                last_battle = now
+                last_battle = idle_since = now
                 r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
                 if not in_match:
                     in_match, towers = True, TowerTracker()
@@ -631,6 +646,8 @@ def main(argv=None) -> int:
                     help="move enemy units this many seconds along their velocity before the policy sees them (0 = off)")
     ap.add_argument("--no-log-guard", dest="log_guard", action="store_false",
                     help="let the model play The Log with no enemy ground unit in its path")
+    ap.add_argument("--auto-queue", action="store_true",
+                    help="tap OK on the result screen and Battle on the main menu (official app only) between matches")
     ap.add_argument("--no-threat-guard", dest="threat_guard", action="store_false",
                     help="do not force an answer card at an enemy X-Bow / Mortar near the river")
     ap.add_argument("--no-siege-reserve", dest="siege_reserve", action="store_false",
