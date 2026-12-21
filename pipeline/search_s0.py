@@ -539,6 +539,7 @@ class Runner:
     """Plays one (arm, opponent, seed) match. ``learner`` = our policy (also the rollout self-model of the opponent);
     ``opps`` = {id: (policy, cfg)}; ``make_env()`` -> RoyaleSelfPlayEnv."""
     probe_xbow_focus = False    # --probe-xbow-focus (SIM-only measurement probe, owner 2026-10-15); False = unchanged
+    learner_deck: tuple = tuple(E.ICEBOW_ENGINE_DECK)   # --learner-deck: our 8 engine names (default icebow, unchanged)
 
     def __init__(self, learner, opps: dict, learner_cfg: dict, make_env, *, horizon_s: float = 12.0,
                  interval: int = 1, topk: int = 4, cells: int = 3, scorer: Optional[Scorer] = None,
@@ -624,7 +625,7 @@ class Runner:
 
     # -- one match -------------------------------------------------------------------------------------
     def setup(self, opp_id: str, seed: int, opp_deck: list, tag: Optional[str] = None):
-        spec = {"tag": tag or f"s0:{opp_id}:{seed}", "opp": {"id": opp_id}, "learner_deck": list(E.ICEBOW_ENGINE_DECK),
+        spec = {"tag": tag or f"s0:{opp_id}:{seed}", "opp": {"id": opp_id}, "learner_deck": list(self.learner_deck),
                 "opp_deck": list(opp_deck), "learner_side": int(seed) % 2, "seed": int(seed)}
         rates = getattr(self, "opp_tower_troops", None)      # L74 troops (--opp-tower-troops); None = no key (unchanged)
         if rates is not None:
@@ -911,6 +912,8 @@ def _init_worker(args: dict) -> None:
                           search_min_p=args["search_min_p"], rollout_self=args.get("rollout_self", "idle"),
                           scorer_version=args.get("scorer", "v1"))
     _W["runner"].probe_xbow_focus = bool(args.get("probe_xbow_focus"))
+    if args.get("learner_deck"):
+        _W["runner"].learner_deck = tuple(args["learner_deck"])
     if args.get("probe_xbow_start"):                        # W18 P-D payoff probe (SIM-only)
         _W["runner"].probe = args["probe_xbow_start"]
     if args.get("opp_tower_troops") is not None:
@@ -1105,6 +1108,10 @@ def main(argv=None) -> int:
                     help="a checkpoint with a learned ability head (rl_royale B6): greedy = press iff p > 0.5 (default, "
                          "unchanged); sample = Bernoulli(p) as in RL rollouts, seeded per match (e1_eval.ability_decide's "
                          "rng_ability from the match tag) so paired arms draw alike (L74 overpress 10-18)")
+    ap.add_argument("--learner-deck", default="",
+                    help="our deck as 8 comma-separated RoyaleSim engine names, e.g. Xbow,Tesla@evolution,Knight@hero,"
+                         "Archer@evolution,Fireball,Skeletons,ElectroSpirit,Log (forms need --forms-mode deck); "
+                         "default icebow")
     ap.add_argument("--forms-mode", default="base", choices=("base", "deck"),
                     help="RoyaleSim card forms: base = every card as its base card (today); deck = decked evolutions / "
                          "heroes the engine loads, refused forms fall back to base (royale_env docstring)")
@@ -1218,7 +1225,10 @@ def main(argv=None) -> int:
     wargs = {"gen": a.gen, "opp_gen": a.opp_gen, "opp_gen_sha256": opp_sha, "s1": a.s1, "opps": opps, "threads": a.threads, "tail_cap": a.tail_cap, "horizon": a.horizon,
              "interval": a.interval, "topk": a.topk, "cells": a.cells,
              "device": a.device, "search_min_p": a.search_min_p, "rollout_self": a.rollout_self,
-             "forms_mode": a.forms_mode, "hero_abilities": a.hero_abilities, "ability_policy": a.ability_policy, "scorer": a.scorer, "census": a.census}
+             "forms_mode": a.forms_mode, "hero_abilities": a.hero_abilities, "ability_policy": a.ability_policy, "scorer": a.scorer, "census": a.census,
+             "learner_deck": [n.strip() for n in a.learner_deck.split(",") if n.strip()]}
+    if wargs["learner_deck"] and len(wargs["learner_deck"]) != 8:
+        raise SystemExit(f"--learner-deck needs 8 engine names, got {len(wargs['learner_deck'])}")
     if decision_active:
         wargs['decision_options'] = decision_cfg
     if a.gate_sample:
@@ -1271,7 +1281,7 @@ def main(argv=None) -> int:
         E.parse_tap_hold(a.tap_hold)
     (a.out / "run.json").write_text(json.dumps({**{k: v for k, v in vars(a).items() if (k not in ('tap_hold', 'play_resume') or v is not None) and (k != "census" or a.census != CENSUS) and (k != 'behaviour_telemetry' or v) and (k != 'tau_plain' or v is not None) and (k not in ('opp_policy', 'opp_T') or a.opp_policy != 'live') and (k not in ('learner_policy', 'learner_T', 'learner_sample_heads', 'learner_T_gate') or a.learner_policy != 'live') and (k != 'predict_drops' or v) and (k != 'own_effects' or v) and (k != 'ability_head_decode' or v != 'greedy') and (k not in ('pipeline_decisions', 'pipeline_tau_delta', 'gate_sample', 'record_plays', 'probe_xbow_focus', 'ability_stats', 'live_levels', 'habit_log', 'spell_log', 'crown_log', 'record_board') or v) and (k not in ('opp_decide_every', 'opp_reaction_ticks', 'opp_tower_troops', 'opp_tau', 'tap_loss', 'tap_slow', 'probe_xbow_start') or v is not None) and (decision_active or k not in decision_cfg)}, "out": str(a.out), "summarise": None,
                                                 "gen_sha256": sha256(REPO / a.gen), "opp_gen_sha256": opp_sha,
-                                                "s1_sha256": sha256(REPO / a.s1),
+                                                "s1_sha256": sha256(REPO / a.s1) if "s1" in opps else None,
                                                 "tau_plain": TAU_PLAIN, "tau_opp": TAU_OPP, "crown_w": CROWN_W,
                                                 "started": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=1),
                                     encoding="utf-8")

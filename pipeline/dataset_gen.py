@@ -48,7 +48,30 @@ CARD_PAD = 0
 FORM_BASE, FORM_EVO, FORM_HERO, FORM_PAD = 0, 1, 2, 3
 _FORMS = {"": FORM_BASE, "evolution": FORM_EVO, "hero": FORM_HERO}
 V3VAL_NPZ = REPO / "icebow" / "data" / "pipeline" / "s1_dataset.npz"
-_ICEBOW: Optional[Deck] = None
+_REF_DECKS: dict[str, Deck] = {}                 # per worker: the reference deck(s) the v3val flag is computed for
+
+
+def _ref_deck(name: str) -> Deck:
+    if name not in _REF_DECKS:
+        _REF_DECKS[name] = load_deck(name)
+    return _REF_DECKS[name]
+
+
+def fixed_vocab(source: Path) -> list[str]:
+    """``card_vocab`` (with ``<pad>`` first) of a generalist checkpoint (``.pt``) or a dataset's meta (``.json`` /
+    ``.npz``): a dataset built with it shares the checkpoint's card ids, so the checkpoint can be fine-tuned on it."""
+    source = Path(source)
+    if source.suffix == ".pt":
+        import torch
+        vocab_list = torch.load(source, map_location="cpu", weights_only=False)["card_vocab"]
+    elif source.suffix == ".npz":
+        with np.load(source, allow_pickle=False) as z:
+            vocab_list = json.loads(str(z["meta"]))["card_vocab"]
+    else:
+        vocab_list = json.loads(source.read_text(encoding="utf-8"))["card_vocab"]
+    if not vocab_list or vocab_list[0] != "<pad>":
+        raise ValueError(f"{source}: card_vocab must start with <pad>")
+    return list(vocab_list)
 
 
 def card_key(engine_name: str) -> Optional[str]:
@@ -246,11 +269,16 @@ class _PublicRows(_Rows):
         super().add(body_only_board(replace(bs, opp_elixir=None)), **kwargs)
 
 
-def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_ticks: int = 0, feature_version: int = 1) -> dict[str, Any]:
-    """One replay file -> its rows with card identities as indices into the returned local ``keys`` (-1 = pad)."""
-    global _ICEBOW
+def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_ticks: int = 0, feature_version: int = 1,
+                ref_deck: str = "icebow", only_ref: bool = False) -> dict[str, Any]:
+    """One replay file -> its rows with card identities as indices into the returned local ``keys`` (-1 = pad).
+    ``ref_deck``: the deck whose sides are returned as ``icebow_sides`` (the v3val flag; name kept for old readers).
+    ``only_ref``: rows of those sides only; a replay with none returns ``{"skip": "no_ref_side"}`` before any build."""
     try:
         rec = read_record(path)
+        ref_sides = deck_sides(rec, _ref_deck(ref_deck))
+        if only_ref and not ref_sides:
+            return {"path": path, "skip": "no_ref_side"}
         st: dict[str, Any] = {}
         if not rec.get("frames"):
             st["no_frames"] = 1                                  # §5cs.69: play-only replay, no wait rows
@@ -287,6 +315,8 @@ def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_t
             actual_plays = sorted([e for o in observers for e in o.plays], key=lambda e: (e['tick'], e['side'], e['card']))
         rows = (_PublicRows if feature_version >= 4 else _Rows)(feature_version)
         for s in ((0,) if mirror else (0, 1)):                   # a mirror match is built once, both sides
+            if only_ref and not mirror and s not in ref_sides:
+                continue
             if decks[s] is not None:
                 build_replay(rec, decks[s], rows, 0, wait_stride=wait_stride, play_window=play_window, val_pct=0,
                              stats=st, shift_ticks=shift_ticks, feature_version=feature_version)
@@ -307,8 +337,6 @@ def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_t
             # Opponent truth in generic engine rows is never a gen_v3.1 input.
             sc[:, 5] = [observers[int(s)].estimate_at(int(t))/10 for s, t in zip(side, a['tick'])]
             sc[:, 6] = 1.0
-        if _ICEBOW is None:
-            _ICEBOW = load_deck("icebow")
         extra = {}
         if feature_version >= 4:
             from .projectile_observation import recording_tokens
@@ -324,7 +352,7 @@ def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_t
             **extra,
             "path": path, "tag": str(rec["tag"]), "keys": keys, "stats": st,
             "deck_keys": {s: sorted(keys[i] for i in ktbl[s, :8]) for s in (0, 1) if decks[s] is not None},
-            "icebow_sides": deck_sides(rec, _ICEBOW),
+            "icebow_sides": ref_sides,
             **({"unit_form": a["unit_form"], "actual_plays": actual_plays} if feature_version >= 3 else {}),
             "tok": a["tok"], "n_tok": np.diff(a["off"]), "sc": sc,
             "hand_card": ktbl[side[:, None], hs], "hand_form": ftbl[side[:, None], hs],
@@ -353,7 +381,11 @@ def v3val_tags(npz: Path = V3VAL_NPZ) -> set[str]:
 
 def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int = 0, workers: int = 4,
           wait_stride: int = 40, play_window: int = 20, val_pct: int = 10, v3val_npz: Path = V3VAL_NPZ,
-          shift_ticks: int = 0, feature_version: int = 1, log=sys.stderr) -> dict[str, Any]:
+          shift_ticks: int = 0, feature_version: int = 1, ref_deck: str = "icebow", only_ref: bool = False,
+          vocab_from: Optional[Path] = None, log=sys.stderr) -> dict[str, Any]:
+    """``ref_deck`` / ``only_ref``: see ``replay_rows``; with ``only_ref`` the v3val flag marks every VAL row (all rows
+    are the reference deck's). ``vocab_from``: fixed card ids (``fixed_vocab``); a replay with a card outside it is
+    skipped and counted (``skipped_vocab``), so the rows read the same embedding rows as the checkpoint."""
     t0 = time.time()
     files, seen = [], set()
     for c in corpora:
@@ -367,7 +399,7 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
     if limit:
         files = files[:limit]
     keep_val = v3val_tags(v3val_npz)
-    jobs = [(f, wait_stride, play_window, shift_ticks, feature_version) for f in files]
+    jobs = [(f, wait_stride, play_window, shift_ticks, feature_version, ref_deck, only_ref) for f in files]
     spool = None
     if feature_version >= 4 and workers == 1:
         import uuid
@@ -378,6 +410,8 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
         res = ReplaySpool(spool)
         for i, job in enumerate(jobs):
             row = _job(job)
+            if 'skip' in row:
+                continue
             if 'error' in row:
                 raise ValueError(f'gen_v3.1 build refuses failed recordings: {row}')
             res.append(row)
@@ -397,11 +431,22 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
     failed = [(r["path"], r["error"]) for r in res if "error" in r]
     if feature_version >= 4 and failed:
         raise ValueError(f'gen_v3.1 build refuses failed recordings: {len(failed)}; first={failed[0]}')
+    skipped = Counter(r["skip"] for r in res if "skip" in r) if spool is None else Counter()
     if spool is None:
-        res = [r for r in res if "error" not in r]
+        res = [r for r in res if "error" not in r and "skip" not in r]
 
-    vocab_keys = sorted({k for r in res for k in r["keys"]})
-    gid = {k: i + 1 for i, k in enumerate(vocab_keys)}          # 0 = pad
+    if vocab_from is not None:
+        if spool is not None:
+            raise ValueError("--vocab-from is not wired for the feature-version >= 4 spool build")
+        vocab_keys = fixed_vocab(vocab_from)[1:]
+        gid = checkpoint_gid(["<pad>"] + vocab_keys)
+        n0 = len(res)
+        res = [r for r in res if all(k in gid for k in r["keys"])]
+        if n0 > len(res):
+            skipped["vocab"] += n0 - len(res)
+    else:
+        vocab_keys = sorted({k for r in res for k in r["keys"]})
+        gid = {k: i + 1 for i, k in enumerate(vocab_keys)}      # 0 = pad
     deck_ix: dict[tuple, int] = {}
     parts: dict[str, list[np.ndarray]] = {}
     disk_parts = ArraySpool(spool) if spool is not None else None
@@ -443,7 +488,8 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
             "y_crowns": r["y_crowns"], "tick": r["tick"], "side": r["side"],
             "rep": np.full(n, rep, np.int32), "split": np.full(n, split, np.int8),
             "deck_id": np.asarray([deck_ix[dk[int(s)]] for s in side], np.int32),
-            "v3val": np.asarray([int(r["tag"] in keep_val and int(s) in r["icebow_sides"]) for s in side], np.int8),
+            "v3val": np.asarray([int((split == 1 if only_ref else r["tag"] in keep_val) and int(s) in r["icebow_sides"])
+                                 for s in side], np.int8),
         }
         if feature_version >= 3:
             cols["unit_form"] = r["unit_form"]
@@ -485,6 +531,8 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
         "kind": "generalist", "corpora": [str(c) for c in corpora], "files_seen": len(files), "replays": len(tags),
         "failed": failed, "grid": grid, "wait_stride": wait_stride, "play_window": play_window, "val_pct": val_pct,
         "shift_ticks": shift_ticks, "v3val_npz": str(v3val_npz), "v3val_tags": len(keep_val), "F": F, "S": S, "PAST_K": PAST_K,
+        "ref_deck": ref_deck, "only_ref": only_ref, "vocab_from": str(vocab_from) if vocab_from is not None else None,
+        "skipped": dict(skipped),
         "sc_zeroed_cols": [SC_SLOT_COLS.start, SC_SLOT_COLS.stop],
         "past_cols": ["card", "form", "x", "y", "dt_s"], "card_pad": CARD_PAD,
         "forms": {"0": "base", "1": "evo", "2": "hero", "3": "pad"},
@@ -524,7 +572,8 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
     return {"out": str(out), "files": len(files), "replays": len(tags), "failed": len(failed),
             "rows": n, "play_rows": int(play.sum()), "wait_rows": int((~play).sum()),
             "val_rows": int((arrs["split"] == 1).sum()), "v3val_rows": int(arrs["v3val"].sum()),
-            "decks": len(deck_ix), "card_vocab": len(vocab_keys), "seconds": round(time.time() - t0, 1),
+            "decks": len(deck_ix), "card_vocab": len(vocab_keys), "skipped": dict(skipped),
+            "seconds": round(time.time() - t0, 1),
             "top20_decks": [(d["rows"], d["sides"], ",".join(d["cards"])) for d in top],
             "stats": meta["stats"]}
 
@@ -673,10 +722,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--val-pct", type=int, default=10)
     ap.add_argument("--v3val-npz", type=Path, default=V3VAL_NPZ)
     ap.add_argument("--shift-ticks", type=int, default=0)
+    ap.add_argument("--ref-deck", default="icebow", help="deck (pipeline/decks/NAME.yaml) the v3val flag is for")
+    ap.add_argument("--only-ref", action="store_true", help="rows of --ref-deck sides only (fine-tune data)")
+    ap.add_argument("--vocab-from", type=Path, default=None,
+                    help="fixed card ids from a generalist checkpoint (.pt) or dataset meta (.json / .npz)")
     a = ap.parse_args(argv)
     s = build(a.corpus, a.out, grid=a.grid, limit=a.limit, workers=a.workers, wait_stride=a.wait_stride,
               play_window=a.play_window, val_pct=a.val_pct, v3val_npz=a.v3val_npz,
-              shift_ticks=a.shift_ticks, feature_version=a.feature_version)
+              shift_ticks=a.shift_ticks, feature_version=a.feature_version, ref_deck=a.ref_deck,
+              only_ref=a.only_ref, vocab_from=a.vocab_from)
     print(json.dumps(s, default=str))
     return 0
 

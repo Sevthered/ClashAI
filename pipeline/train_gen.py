@@ -352,6 +352,26 @@ def main_opp(a, arrs: dict, meta: dict) -> int:
     return 0
 
 
+def finetune_init(st0: dict, a, vocab_list: list) -> dict:
+    """``--finetune-from``: check the checkpoint fits this run and take its shape; returns its state dict. The card
+    ids must be the checkpoint's (else every card embedding row would mean another card), and the feature version
+    the same; d / layers / d_c are the checkpoint's whatever the flags say."""
+    if not st0.get("gen"):
+        raise ValueError("--finetune-from needs a generalist checkpoint (no 'gen' key)")
+    if st0.get("architecture") or st0.get("memory"):
+        raise ValueError("--finetune-from takes a plain GenModel checkpoint (no architecture / memory variants)")
+    if list(st0["card_vocab"]) != list(vocab_list):
+        raise ValueError("--finetune-from: the dataset's card_vocab differs from the checkpoint's; "
+                         "build the dataset with dataset_gen --vocab-from <checkpoint>")
+    o = st0["args"]
+    if int(o.get("feature_version") or 1) != int(a.feature_version or 1):
+        raise ValueError(f"--finetune-from: feature_version {o.get('feature_version')} != {a.feature_version}")
+    if o.get("cue_data") or a.cue_data is not None:
+        raise ValueError("--finetune-from with cue sidecars is not wired")
+    a.d, a.layers, a.d_c = int(o["d"]), int(o["layers"]), int(o["d_c"])
+    return st0["model"]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--feature-version", type=int, choices=(1, 2, 3, 4, 5, 6), default=None)
@@ -409,6 +429,11 @@ def main(argv=None) -> int:
     ap.add_argument("--init", type=Path, default=None, help="opp trainer: fine-tune from this checkpoint")
     ap.add_argument("--opp-oversample", default="", help="MASK.npy:K -- opp trainer: train rows where the bool mask (one entry "
                     "per data row) is set appear K times per epoch (absent = unchanged)")
+    ap.add_argument("--finetune-from", type=Path, default=None,
+                    help="start from this generalist checkpoint (its d / layers / d_c; the dataset must share its "
+                         "card_vocab: dataset_gen --vocab-from)")
+    ap.add_argument("--patience", type=int, default=0,
+                    help="stop after this many epochs without a better --select (0 = run every epoch)")
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-rows", type=int, default=100000)
@@ -427,6 +452,8 @@ def main(argv=None) -> int:
     if a.feature_version is not None and max(expected_data_version, 2) != max(version, 2):
         raise ValueError("feature version does not match dataset")
     a.feature_version = version if a.feature_version is None else a.feature_version
+    if opp_mode and a.finetune_from is not None:
+        raise ValueError("--finetune-from is for the plain generalist trainer; the opp trainer takes --init")
     if opp_mode:
         if a.max_steps <= 0:
             raise ValueError("the opp trainer needs --max-steps")
@@ -491,9 +518,15 @@ def main(argv=None) -> int:
         p_row = w[tr_idx].astype(np.float64)
         p_row /= p_row.sum()
     vocab_list = meta["card_vocab"]
+    init_state = None
+    if a.finetune_from is not None:
+        st0 = torch.load(a.finetune_from, map_location="cpu", weights_only=False)
+        init_state = finetune_init(st0, a, vocab_list)
     model = GenModel(d=a.d, layers=a.layers, d_c=a.d_c, n_cards=len(vocab_list), feature_version=a.feature_version).to(dev)
     if a.cue_data is not None:
         model.add_cue_in()                                    # zero-init (STEP_C_SPEC 3); trained from row 1 here
+    if init_state is not None:
+        model.load_state_dict(init_state, strict=True)
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.01)
     if a.smoke_one_batch:
@@ -514,10 +547,17 @@ def main(argv=None) -> int:
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=max(steps, 1), pct_start=0.05)
     tag = f"{a.tag}_s{a.seed}" if a.tag else f"s{a.seed}"
     ckpt = a.out_dir / f"gen_{tag}.pt"
-    hist, best = [], -1.0
+    hist, best, stale = [], -1.0, 0
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
+    if init_state is not None:                       # the starting point on these val rows: what the fine-tune adds
+        ev0 = evaluate(model, va, grid=a.grid)
+        ev0_v3 = evaluate(model, v3, grid=a.grid) if len(v3_idx) else {"rows": 0}
+        print(json.dumps({"epoch": 0, **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev0.items()}}),
+              flush=True)
+        print(json.dumps({"v3val": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev0_v3.items()}}),
+              flush=True)
     for ep in range(a.epochs):
         model.train()
         te = time.time()
@@ -557,13 +597,19 @@ def main(argv=None) -> int:
                           if k not in ("train_parts", "v3val")}), flush=True)
         print(json.dumps({"v3val": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev_v3.items()}}), flush=True)
         if ev[a.select] > best:
-            best = ev[a.select]
+            best, stale = ev[a.select], 0
             _args = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}
             torch.save({"model": model.state_dict(), "args": _args, "deck": "generalist", "epoch": ep + 1, "val": ev,
-                        "n_params": n_params, "gen": True, "card_vocab": vocab_list, "d_c": a.d_c}, ckpt)
+                        "n_params": n_params, "gen": True, "card_vocab": vocab_list, "d_c": a.d_c,
+                        **({"finetuned_from": str(a.finetune_from)} if a.finetune_from is not None else {})}, ckpt)
+        else:
+            stale += 1
         (a.out_dir / f"hist_gen_{tag}.json").write_text(json.dumps({"seed": a.seed, "n_params": n_params,
                                                                      "ckpt": str(ckpt), "val_sample": a.val_sample,
                                                                      "val_rows": va_idx.tolist(), "hist": hist}))
+        if a.patience and stale >= a.patience:
+            print(json.dumps({"early_stop": ep + 1, "best": best, "patience": a.patience}), flush=True)
+            break
     st = torch.load(ckpt, map_location=dev)
     model.load_state_dict(st["model"])
     ev_tr = evaluate(model, rows.view(rng.choice(tr_idx, size=min(len(tr_idx), 20000), replace=False)), grid=a.grid)

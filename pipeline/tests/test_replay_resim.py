@@ -163,3 +163,54 @@ def test_gzip_records_round_trip_through_the_corpus_reader(record, tmp_path):
     files = DS.corpus_files(tmp_path)
     assert [f.name for f in files] == ["replay_a.json", "replay_b.json.gz"]
     assert DS.read_record(files[1])["tag"] == record["tag"]
+
+
+def _write_records(tmp_path, recs):
+    import gzip
+    import json
+    for i, rec in enumerate(recs):
+        rec = {**rec, "tag": f"{rec['tag']}{i}"}
+        with gzip.open(tmp_path / f"replay_{rec['tag']}.json.gz", "wt", encoding="utf-8") as fh:
+            json.dump(rec, fh)
+
+
+def test_gen_dataset_keeps_only_the_reference_deck_sides(record, env, tmp_path):
+    import json
+    import numpy as np
+    from pipeline import dataset_gen as G
+    catalogue = frozenset(c.name for c in env.core.cards())
+    hog_vs_hog = _payload([_event(0, 120, "team", "ice-spirit", 9000, 8000)])
+    hog_vs_hog["battle"]["team"]["players"][0]["deck"] = [{"card_key": c, "level": 11} for c in HOG]
+    other = R.resim(env, match_plan(hog_vs_hog, catalogue), R.side_facts(hog_vs_hog))
+    assert not isinstance(other, str), other
+    _write_records(tmp_path, [record, other])
+    full = G.build([tmp_path], tmp_path / "all.npz", grid="floor", workers=1, log=None)
+    vocab_file = tmp_path / "all.json"
+    # the fixed vocabulary is a superset with a card these replays never use: ids must follow it, not the data
+    meta = json.loads(vocab_file.read_text(encoding="utf-8"))
+    meta["card_vocab"] = ["<pad>", "aaa-not-a-card"] + meta["card_vocab"][1:]
+    vocab_file.write_text(json.dumps(meta), encoding="utf-8")
+    s = G.build([tmp_path], tmp_path / "ref.npz", grid="floor", workers=1, log=None, ref_deck="icebow",
+                only_ref=True, vocab_from=vocab_file)
+    assert full["replays"] == 2 and s["replays"] == 1 and s["skipped"] == {"no_ref_side": 1}
+    z = np.load(tmp_path / "ref.npz", allow_pickle=False)
+    zmeta = json.loads(str(z["meta"]))
+    assert zmeta["card_vocab"] == meta["card_vocab"]
+    assert set(z["side"].tolist()) == {0}                         # icebow is the team side; hog rows dropped
+    vocab = zmeta["card_vocab"]
+    played = [vocab[c] for c in z["y_card"][z["y_gate"] == 1]]
+    assert played == ["skeletons", "knight", "tesla"]
+    deck = sorted(vocab[c] for c in z["deck_card"][0])
+    assert deck == sorted(ICEBOW)
+    assert (z["v3val"] == ((z["split"] == 1) & (z["side"] == 0))).all()
+
+
+def test_gen_dataset_skips_replays_with_cards_outside_a_fixed_vocab(record, tmp_path):
+    import json
+    from pipeline import dataset_gen as G
+    _write_records(tmp_path, [record])
+    vocab_file = tmp_path / "v.json"
+    vocab_file.write_text(json.dumps({"card_vocab": ["<pad>", "knight", "tesla"]}), encoding="utf-8")
+    import pytest as _pt
+    with _pt.raises(SystemExit):                                  # no rows left: the builder refuses
+        G.build([tmp_path], tmp_path / "x.npz", grid="floor", workers=1, log=None, vocab_from=vocab_file)
