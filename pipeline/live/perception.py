@@ -39,7 +39,7 @@ ELIXIR_NUMBER_BOX = (100, 618, 132, 646)
 # every sampled frame (2:31 .. 0:05, +1:50) with the box 9 px higher (measured 2026-12-21 over offsets -20..0)
 TIMER_BOX = (304, 22, 368, 59)
 # vertical shifts (reference px) tried for a tower whose HP does not read at the box: arenas draw it at different heights
-TOWER_DY = (0, -4, -8, -12, 4)
+TOWER_DY = (0, -4, -8, -12, -16, -20, 4)   # match 12's arena drew the HP ~16 px above the box (-12 read at 0.62)
 MIN_TOWER_HP = 20       # a shifted box could catch a level badge (9..15); no standing tower reads below this
 UNIT_VIEW_BOX = (8, 33, 360, 513)
 # TOWER order of the obs contract: my K, my L, my R, opp K, opp L, opp R
@@ -54,6 +54,7 @@ CAN_LAND_ON_TOWERS = frozenset({"bomb", "phoenix_egg"})
 
 OFFSET_CONF = 0.4                           # unit_detector: cells at or above this move to their foot
 MERGE_RADIUS = 0.6                          # tiles: greedy NMS on feet
+DUP_R = 0.6                                 # tiles: a same-name mine/enemy pair this close is one body
 RENAME_FLOOR = 0.05
 DIGIT_MIN_CONF = 0.8
 TIMER_IN_BATTLE_CONF = 0.95                 # state_reader: "in battle" = timer read this surely
@@ -349,7 +350,15 @@ class Perception:
             out.append(Detection(self.key_of.get(u), int(ch[k]) % 2,
                                  float(np.clip(foot[1] / COLS, 0, 1)), float(np.clip(foot[0] / ROWS, 0, 1)),
                                  float(scores[k]), u))
-        return out
+        # one body, both channels (match 12: each of my Archers also read as an enemy Archer on the same tile): drop
+        # the weaker of a same-name pair closer than DUP_R tiles on opposite sides
+        drop = set()
+        for i, a in enumerate(out):
+            for j, b in enumerate(out):
+                if i < j and a.bab == b.bab and a.side != b.side and \
+                        np.hypot((a.x - b.x) * COLS, (a.y - b.y) * ROWS) < DUP_R:
+                    drop.add(j if a.score >= b.score else i)
+        return [d for k, d in enumerate(out) if k not in drop]
 
     # ---------------------------------------------------------------- all
     def read(self, img: np.ndarray, standing: Sequence[bool] = (True,) * 6, units: bool = True) -> Reads:
