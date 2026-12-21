@@ -32,7 +32,7 @@ SCALE = 4
 STRIDE = 8                            # heatmap cell = STRIDE input px = STRIDE * SCALE frame px
 IN_W, IN_H = (CROP[2] - CROP[0]) // SCALE, (CROP[3] - CROP[1]) // SCALE          # 180 x 225
 HM_W, HM_H = -(-IN_W // STRIDE), -(-IN_H // STRIDE)                                # 23 x 29
-MAX_PROGRESS, NEG_GAP_S, WIN_BEFORE_S, WIN_AFTER_S = 0.9, 1.0, 3.5, 1.0
+MAX_PROGRESS, NEG_GAP_S, WIN_BEFORE_S, WIN_AFTER_S = 0.9, 1.0, 5.0, 1.0   # 5 s: a Barbarian Barrel shows ~4 s early
 KING_PX = (359.0, 234.0)
 TARGETS_PX = [(179, 825), (538, 825), (359, 917), (179, 700), (538, 700), (359, 760)]   # my towers and my half
 
@@ -78,8 +78,11 @@ class Sample:
     t_sec: Optional[float] = None
 
 
-def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Sequence[Path], kind: str = "barrel"):
-    """-> (positives, negatives) Samples of landings of ``kind`` (one model per kind)."""
+def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Sequence[Path], kind: str = "barrel",
+          pos_only: Sequence[Path] = ()):
+    """-> (positives, negatives) Samples of landings of ``kind`` (one model per kind). Frame dirs in ``pos_only``
+    give positives only (TV replays: the bottom player's own barrels fly there unlabelled)."""
+    pos_only = {str(Path(d)) for d in pos_only}
     pos: list[Sample] = []
     neg: list[Sample] = []
     ev = 0
@@ -93,6 +96,8 @@ def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Seq
                 continue
             end = l["t_host"] * 1000
             windows.append((end - WIN_BEFORE_S * 1000, end + WIN_AFTER_S * 1000))
+            if item.get("review") == "reject":      # eyeballed as no such event: neither positive nor negative
+                continue
             for b in item["boxes"]:
                 if b["progress"] > MAX_PROGRESS:
                     continue
@@ -101,6 +106,8 @@ def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Seq
                                   l["t_sec"]))
             ev += 1
         gap = NEG_GAP_S * 1000
+        if str(Path(fd)) in pos_only:
+            continue
         for f in frames:
             t = frame_ms(f)
             if not any(a - gap <= t <= b + gap for a, b in windows):
@@ -196,7 +203,7 @@ def train(a) -> int:
             cache[p] = to_input(np.asarray(Image.open(p).convert("RGB"))).astype(np.float16)
         return cache[p].astype(np.float32)
 
-    pos, neg = build(a.labels, a.frames, a.neg_frames, a.kind)
+    pos, neg = build(a.labels, a.frames, a.neg_frames, a.kind, a.pos_only)
     hold_dirs = {str(Path(d)) for d in a.holdout_frames}
     hold = [s for s in pos if (s.t_sec is not None and s.t_sec >= a.holdout_after) or str(s.path.parent) in hold_dirs]
     tr_pos = [s for s in pos if s not in hold]
@@ -212,6 +219,10 @@ def train(a) -> int:
         (val_neg if d_ in hold_dirs else tr_neg).extend(ss if d_ in hold_dirs else ss[:k])
         if d_ not in hold_dirs:
             val_neg.extend(ss[k:])
+    if a.max_neg and len(tr_neg) > a.max_neg:            # bound the input cache (~240 KB a frame)
+        tr_neg = random.Random(1).sample(tr_neg, a.max_neg)
+    if a.max_neg and len(val_neg) > a.max_neg // 2:
+        val_neg = random.Random(2).sample(val_neg, a.max_neg // 2)
     print(f"positives train {len(tr_pos)} (events {sorted({s.event for s in tr_pos})}) holdout {len(hold)} "
           f"(events {sorted({s.event for s in hold})}); negatives train {len(tr_neg)} val {len(val_neg)}", flush=True)
     paster = Paster(tr_pos, inp)
@@ -287,6 +298,8 @@ def main(argv=None) -> int:
     t.add_argument("--holdout-after", type=float, default=1e9, help="landings at t_sec >= this are held out")
     t.add_argument("--holdout-frames", type=Path, nargs="*", default=[], help="frame dirs held out whole (test)")
     t.add_argument("--neg-holdout", type=float, default=0.3, help="last share of each other dir's negatives -> val")
+    t.add_argument("--pos-only", type=Path, nargs="*", default=[], help="frame dirs used for positives only")
+    t.add_argument("--max-neg", type=int, default=0, help="subsample training negatives to this many (val: half)")
     t.add_argument("--kind", default="barrel", choices=["barrel", "barb_barrel", "miner"])
     t.add_argument("--out", type=Path, required=True)
     t.add_argument("--steps", type=int, default=1500)

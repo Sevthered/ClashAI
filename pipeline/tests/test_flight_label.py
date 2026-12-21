@@ -39,11 +39,11 @@ def test_barbarians_card_and_enemy_half_barbarian_are_not_barrels():
 
 
 def test_barb_barrel_path_starts_above_the_barbarian():
-    from pipeline.live.flight_label import BB_ROLL, ENEMY_KING_PX, Landing, path_start
+    from pipeline.live.flight_label import BB_PATH, ENEMY_KING_PX, Landing, path_start
 
     class Warp:
         def board_to_frame(self, x, y):
             return x, y
     l = Landing("barb_barrel", 0.0, 0.0, 9.0, 20.0)
-    assert path_start(l, Warp(), 18, 32) == (9.0, 20.0 - BB_ROLL)
+    assert path_start(l, Warp(), 18, 32) == (9.0, 20.0 - BB_PATH)
     assert path_start(Landing("barrel", 0.0, 0.0, 9.0, 20.0), Warp()) == ENEMY_KING_PX

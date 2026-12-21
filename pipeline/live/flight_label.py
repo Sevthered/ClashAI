@@ -9,7 +9,8 @@ a corridor around the segment; the largest such blob is the barrel. Boxes whose 
 increase with time are dropped.
 
 A Barbarian Barrel rolls straight down the board (towards me) from where it was cast and breaks into one Barbarian
-where it stops, ``BB_ROLL`` tiles on: its path is (x, y - BB_ROLL) -> the lone Barbarian's first read.
+where it stops, ~4.5 tiles on. The Barbarian is first read 1-2 s later, having walked on (a19-a23 and TV frames,
+2026-12-21: the break shows 2-4 tiles above that read), so the searched path is (x, y - BB_PATH) -> the read.
 
     python -m pipeline.live.flight_label --log data/live_logs/auto18.jsonl --frames data/live_frames/a18 \\
         --out data/flight_labels/auto18.json --montage /tmp/m.jpg
@@ -29,8 +30,9 @@ DEEP_Y = 17.0                         # tiles from the top: my half
 BARREL_Y = 23.0                       # barrels are aimed at my princess towers (y ~25.5)
 GROUP_R = 3.0
 BB_MIN_Y = 14.0                       # a Barbarian Barrel's Barbarian first read at least this deep (river ~15-16)
-BB_ROLL = 4.5                         # tiles rolled before it breaks (assumed card stat; check on frames)
+BB_PATH = 8.0                         # tiles searched above the Barbarian's first read: roll (~4.5) + walk before read
 WINDOW_S, AFTER_S = 3.2, 0.2
+BB_WINDOW_S = 4.5                     # Barbarian Barrel: the break often shows 3+ s before the Barbarian's first read
 CORRIDOR_PX, DIFF_T, MIN_AREA, END_SKIP = 70.0, 40, 350, 0.08
 
 
@@ -98,10 +100,10 @@ def _seg_dist(px: np.ndarray, py: np.ndarray, a: tuple, b: tuple) -> tuple[np.nd
 
 def path_start(l: Landing, warp, W: int = 720, H: int = 1280) -> tuple[float, float]:
     """Frame px where landing ``l``'s object started: the enemy king tower for a Goblin Barrel (and Miner), the
-    cast point BB_ROLL tiles above the Barbarian for a Barbarian Barrel."""
+    point BB_PATH tiles above the Barbarian's first read for a Barbarian Barrel."""
     if l.kind != "barb_barrel":
         return ENEMY_KING_PX
-    fx, fy = warp.board_to_frame(l.x / 18.0, max(0.0, l.y - BB_ROLL) / 32.0)
+    fx, fy = warp.board_to_frame(l.x / 18.0, max(0.0, l.y - BB_PATH) / 32.0)
     return (fx * W, fy * H)
 
 
@@ -111,7 +113,8 @@ def label_landing(l: Landing, frames: Sequence[Path], warp, load) -> list[Flight
     from scipy import ndimage
     t_ms = [int(f.stem.split("_")[-1]) for f in frames]
     end = l.t_host * 1000.0
-    sel = [f for f, t in zip(frames, t_ms) if end - WINDOW_S * 1000 <= t <= end + AFTER_S * 1000]
+    win = BB_WINDOW_S if l.kind == "barb_barrel" else WINDOW_S
+    sel = [f for f, t in zip(frames, t_ms) if end - win * 1000 <= t <= end + AFTER_S * 1000]
     if len(sel) < 4:
         return []
     imgs = np.stack([load(f) for f in sel]).astype(np.int16)
