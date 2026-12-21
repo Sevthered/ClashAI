@@ -58,3 +58,27 @@ def test_reserve_off_when_defending_leaking_or_zero():
     assert G.reserve_mask(allowed, costs, 9.0, [], 4.0).all()
     assert G.reserve_mask(allowed, costs, 2.0, [], 0.0).all()
     assert not G.reserve_mask(allowed, costs, 6.0, [_det("hog_rider", 4, 20, held=True)], 4.0)[0]
+
+
+def test_wincon_balloon_confirmed_approaching_then_answered_once():
+    w = G.WinconWatch()
+    assert w.update(74.0, [_det("balloon", 14.65, 11.3)]) is None           # one read
+    th = w.update(74.5, [_det("balloon", 14.6, 12.5)])
+    assert th is not None and th.air and th.name == "balloon"
+    assert w.should_force(74.5)
+    w.answered(74.5, th)
+    assert not w.should_force(76.0)
+    assert w.update(75.0, [_det("balloon", 14.6, 13.5)]) is None            # the same balloon: answered
+
+
+def test_wincon_ignores_retreating_far_and_non_wincon():
+    w = G.WinconWatch()
+    w.update(1.0, [_det("hog_rider", 3.5, 14.0), _det("giant", 9.0, 5.0), _det("knight", 4.0, 12.0)])
+    th = w.update(1.5, [_det("hog_rider", 3.5, 12.5), _det("giant", 9.0, 5.5), _det("knight", 4.0, 13.0)])
+    assert th is None                       # hog moving away, giant still at the back, knight not a win condition
+
+
+def test_wincon_spot():
+    th = G.WinconThreat("balloon", 14.6, 12.5, True)
+    assert G.wincon_spot("tesla", th) == (9.0 + G.PULL_DX, G.PULL_Y, G.PULL_R)
+    assert G.wincon_spot("archers", th)[:2] == (14.6, G.LANE_Y)

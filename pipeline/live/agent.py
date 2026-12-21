@@ -179,9 +179,11 @@ class LivePolicy:
         self.last_elixir: Optional[int] = None                  # the last elixir that read (an unread one holds it)
         self.prev_enemy: list = []                               # (t, bab, x_tiles, y_tiles) of the last read
         self.tracks: list = []                                   # (t_last_read, Detection) of enemies, for coast()
-        from .guards import SiegeWatch
+        from .guards import SiegeWatch, WinconWatch
         self.siege = SiegeWatch()
+        self.wincon = WinconWatch()
         self.threat_guard = True
+        self.wincon_guard = True
         self.reserve = 0.0                                       # elixir kept back always (0 = only after siege)
         self.siege_reserve = True                                # keep guards.SIEGE_RESERVE once siege was seen
         from .perception import game_data
@@ -320,10 +322,25 @@ class LivePolicy:
         for c in G.ANSWER_CARDS:
             answer[self.slot_of_bab[c]] = True
         rule = None
+        wth = self.wincon.update(t_now, reads.units)
+        wans = np.zeros(8, bool)
+        if wth is not None:
+            for c in (G.WIN_ANSWERS_AIR if wth.air else G.WIN_ANSWERS_GROUND):
+                wans[self.slot_of_bab[c]] = True
+        my_tesla = any(u.side == 0 and u.bab == "tesla" and u.y * 32 >= G.MY_HALF_Y for u in reads.units)
         if self.threat_guard and threat is not None and self.siege.should_force(t_now) and (allowed & answer).any():
             d = self.E.live_decide(self.policy, enc, heads, p, allowed & answer, tau=self.tau, stalled=True,
                                    device=self.device)
             rule = "threat"
+        elif (self.wincon_guard and wth is not None and not my_tesla and self.wincon.should_force(t_now)
+              and (allowed & wans).any()):
+            d = self.E.live_decide(self.policy, enc, heads, p, allowed & wans, tau=self.tau, stalled=True,
+                                   device=self.device)
+            rule = "wincon"
+            card_w = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
+            wx, wy, wr = G.wincon_spot(card_w, wth)
+            d = dict(d, cell=self._cell_near(enc, d["slot"], wx, wy, wr))
+            self.wincon.answered(t_now, wth)
         else:
             reserve = max(self.reserve, G.SIEGE_RESERVE if (self.siege_reserve and self.siege.seen_siege) else 0.0)
             if threat is None and reserve > 0:
@@ -351,7 +368,8 @@ class LivePolicy:
         d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2),
                  **({"log_guard_blocked_cell": guarded} if guarded is not None else {}),
                  **({"rule": rule} if rule else {}),
-                 **({"threat": [round(v, 2) for v in threat]} if threat is not None else {}))
+                 **({"threat": [round(v, 2) for v in threat]} if threat is not None else {}),
+                 **({"wincon": [wth.name, round(wth.x, 2), round(wth.y, 2)]} if wth is not None else {}))
         if d["play"]:
             x, y = cell_xy(d["cell"], self.grid)
             card0 = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
@@ -510,6 +528,7 @@ def run_live(a) -> int:
     pol.lead_s = a.lead_s
     pol.log_guard = a.log_guard
     pol.threat_guard, pol.siege_reserve, pol.reserve = a.threat_guard, a.siege_reserve, a.reserve
+    pol.wincon_guard = a.wincon_guard
     clock = MatchClock()
     profile = load_device(a.device)
     warp = device_warp(profile, OC.load_deck("xbow30"))
@@ -576,6 +595,7 @@ def run_live(a) -> int:
                     pol.done, pol.prev_hand, pol.prev_enemy, pol.last_elixir = [], None, [], None
                     pol.tracks = []
                     pol.siege.reset()
+                    pol.wincon.reset()
                     opp.reset()
                     spells.reset()
                     clock.reset()
@@ -648,6 +668,8 @@ def main(argv=None) -> int:
                     help="let the model play The Log with no enemy ground unit in its path")
     ap.add_argument("--auto-queue", action="store_true",
                     help="tap OK on the result screen and Battle on the main menu (official app only) between matches")
+    ap.add_argument("--no-wincon-guard", dest="wincon_guard", action="store_false",
+                    help="do not force an early Tesla / answer at an approaching Balloon, Hog, Giant, ...")
     ap.add_argument("--no-threat-guard", dest="threat_guard", action="store_false",
                     help="do not force an answer card at an enemy X-Bow / Mortar near the river")
     ap.add_argument("--no-siege-reserve", dest="siege_reserve", action="store_false",

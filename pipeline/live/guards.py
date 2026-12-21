@@ -88,3 +88,74 @@ def reserve_mask(allowed: np.ndarray, costs: Sequence[float], elixir: float, uni
         return allowed
     keep = np.array([elixir - c >= reserve for c in costs], bool)
     return allowed & keep
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Win conditions (auto18, 74-77 s: a Balloon was read from y 11 with Tesla in hand at 4-5 elixir; the gate sat at
+# 0.06-0.19 until 77 s, the Tesla went live ~1.5 s later and the Balloon reached my tower). A building-targeting win
+# condition confirmed on two reads, heading my way between WIN_MIN_Y and WIN_MAX_Y, forces ONE answer early, before
+# the 1.2-1.9 s deploy delay makes it late. Tesla goes to the pull spot (centre, toward the lane); a troop goes to the
+# lane in front of my tower.
+# ---------------------------------------------------------------------------------------------------------------
+WINCON_AIR = frozenset({"balloon", "lava_hound", "skeleton_barrel"})
+WINCON_GROUND = frozenset({"hog", "hog_rider", "royal_hog", "ram_rider", "battle_ram", "giant", "royal_giant", "golem",
+                           "electro_giant", "goblin_giant"})
+WINCON = WINCON_AIR | WINCON_GROUND
+WIN_ANSWERS_AIR = ("tesla", "archers")
+WIN_ANSWERS_GROUND = ("tesla", "knight", "skeletons")
+WIN_MIN_Y, WIN_MAX_Y = 8.0, 19.0
+WIN_MATCH_R, WIN_GAP_S = 3.0, 6.0
+PULL_Y, PULL_DX, PULL_R = 21.0, 2.5, 3.0     # Tesla: tiles from the top / from the centre toward the lane / radius
+LANE_Y, LANE_R = 19.5, 3.0                   # troops: in front of my tower in the threat's lane
+
+
+@dataclass
+class WinconThreat:
+    name: str
+    x: float                                  # tiles
+    y: float
+    air: bool
+
+
+@dataclass
+class WinconWatch:
+    last_forced: Optional[float] = None
+    _prev: list = field(default_factory=list)   # (name, x, y) on the last read
+    _forced_tracks: list = field(default_factory=list)   # (name, x, y, t) answered
+
+    def reset(self) -> None:
+        self.__init__()
+
+    def update(self, t: float, units: Sequence) -> Optional[WinconThreat]:
+        """The deepest confirmed, approaching enemy win condition not yet answered, or None (real reads only)."""
+        cur = [(d.bab, d.x * 18, d.y * 32) for d in units
+               if d.side == 1 and d.bab in WINCON and not getattr(d, "held", False)]
+        best = None
+        for n, x, y in cur:
+            prev = [p for p in self._prev if p[0] == n and np.hypot(p[1] - x, p[2] - y) <= WIN_MATCH_R]
+            if not prev or not WIN_MIN_Y <= y <= WIN_MAX_Y:
+                continue
+            if y < max(p[2] for p in prev) - 0.3:            # moving away from me
+                continue
+            if any(f[0] == n and abs(f[1] - x) <= WIN_MATCH_R and t - f[3] <= 12.0 and y >= f[2] - 1.0
+                   for f in self._forced_tracks):            # this one was answered already
+                continue
+            if best is None or y > best.y:
+                best = WinconThreat(n, x, y, n in WINCON_AIR)
+        self._prev = cur
+        return best
+
+    def should_force(self, t: float) -> bool:
+        return self.last_forced is None or t - self.last_forced >= WIN_GAP_S
+
+    def answered(self, t: float, th: WinconThreat) -> None:
+        self.last_forced = t
+        self._forced_tracks = [f for f in self._forced_tracks if t - f[3] <= 12.0] + [(th.name, th.x, th.y, t)]
+
+
+def wincon_spot(card: str, th: WinconThreat) -> tuple[float, float, float]:
+    """(x, y, radius) in tiles where the forced answer ``card`` should go against ``th``."""
+    side = 1.0 if th.x >= 9.0 else -1.0
+    if card == "tesla":
+        return 9.0 + side * PULL_DX, PULL_Y, PULL_R
+    return float(np.clip(th.x, 1.5, 16.5)), LANE_Y, LANE_R
