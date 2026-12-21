@@ -208,3 +208,45 @@ def test_log_guard_needs_an_enemy_ground_unit_in_the_path():
     assert not log_has_target([Detection("goblins", 1, 9.0 / 18, 12.0 / 32, 0.8, "goblin")], tx, ty, fly)  # other lane
     assert not log_has_target([Detection("goblins", 0, 3.0 / 18, 12.0 / 32, 0.8, "goblin")], tx, ty, fly)  # mine
     assert not log_has_target([], tx, ty, fly)
+
+
+def test_tower_tracker_ignores_dropped_digit_king_reads():
+    """auto23 (2026-12-21): the enemy king read 484 (true 4824) for whole matches and the policy saw it at 10%."""
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    full = [None, 3052, 3052, None, 3052, 3052]
+    tt.update(full, 0.0)
+    for k in range(1, 6):                              # first king read ever is the misread
+        frac, alive = tt.update([None, 3052, 3052, 484, 3052, 3052], k * 0.5)
+    assert frac[3] == 1.0 and alive[3]
+    tt.update([None, 3052, 3052, 4824, 3052, 3052], 3.0)
+    for k in range(7, 12):                             # read right once, then the misread repeats
+        frac, alive = tt.update([None, 3052, 3052, 484, 3052, 3052], k * 0.5)
+    assert frac[3] == 1.0
+
+
+def test_tower_tracker_dropped_digit_does_not_fake_rubble():
+    """Review 2026-12-21: 3052, 2726, 276, then digits covered for 3 s marked a live princess destroyed."""
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 3052, 3052, None, 3052, 3052], 0.0)
+    tt.update([None, 2726, 3052, None, 3052, 3052], 0.5)
+    tt.update([None, 276, 3052, None, 3052, 3052], 1.0)
+    for k in range(3, 10):
+        frac, alive = tt.update([None, None, 3052, None, 3052, 3052], k * 0.5)
+    assert alive[1] and frac[1] > 0.8
+
+
+def test_tower_tracker_real_drop_then_dropped_digit():
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 3052, 3052, None, 3052, 3052], 0.0)
+    tt.update([None, 1900, 3052, None, 3052, 3052], 0.5)   # a real big drop, pending
+    frac, _ = tt.update([None, 190, 3052, None, 3052, 3052], 1.0)   # misread of the new value: not a confirmation
+    assert frac[1] > 0.5
+
+
+def test_dropped_digit_rule():
+    from pipeline.live.agent import TowerTracker as T
+    assert T.dropped_digit(484, 4824) and T.dropped_digit(276, 2726) and T.dropped_digit(300, 3000)
+    assert not T.dropped_digit(2400, 4824) and not T.dropped_digit(4824, 4824) and not T.dropped_digit(48, 4824)

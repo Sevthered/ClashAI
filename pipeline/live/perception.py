@@ -39,7 +39,9 @@ ELIXIR_NUMBER_BOX = (100, 618, 132, 646)
 # every sampled frame (2:31 .. 0:05, +1:50) with the box 9 px higher (measured 2026-12-21 over offsets -20..0)
 TIMER_BOX = (304, 22, 368, 59)
 # vertical shifts (reference px) tried for a tower whose HP does not read at the box: arenas draw it at different heights
-TOWER_DY = (0, -4, -8, -12, -16, -20, 4)   # match 12's arena drew the HP ~16 px above the box (-12 read at 0.62)
+TOWER_DY = (0, -2, -4, -6, -8, -10, -12, -14, -16, -18, -20, 2, 4)   # 2-px steps: the enemy king's 4824 sits at -6;
+# at -8 it reads "484" at conf 0.81-0.91 and the old 4-px search locked there (13 of 28 matches of auto23, 2026-12-21)
+TOWER_KEEP_CONF = 0.95                      # a read at the remembered height below this re-searches every height
 MIN_TOWER_HP = 20       # a shifted box could catch a level badge (9..15); no standing tower reads below this
 UNIT_VIEW_BOX = (8, 33, 360, 513)
 # TOWER order of the obs contract: my K, my L, my R, opp K, opp L, opp R
@@ -246,20 +248,37 @@ class Perception:
         out = []
         boxes = [(l, t + dy, r, b + dy) for (l, t, r, b), dy in zip(TOWER_BOXES, dys)]
         first = self._digits(self.hp_m, [crop(ref, bx) for bx in boxes], "0123456789")
+        ok = lambda tx, c: bool(tx) and c >= DIGIT_MIN_CONF and int(tx) >= MIN_TOWER_HP
+        out: list = [None] * len(TOWER_BOXES)
+        retry, crops, owners = [], [], []                   # every tower's other heights in ONE model run (cost)
         for i, (text, conf) in enumerate(first):
-            if text and conf >= DIGIT_MIN_CONF and int(text) >= MIN_TOWER_HP:
-                out.append(int(text))
+            if text and conf >= TOWER_KEEP_CONF and int(text) >= MIN_TOWER_HP:
+                out[i] = int(text)
                 continue
+            retry.append(i)
             l, t, r, b = TOWER_BOXES[i]
-            tries = [dy for dy in TOWER_DY if dy != dys[i]]
-            res = self._digits(self.hp_m, [crop(ref, (l, max(0, t + dy), r, b + dy)) for dy in tries], "0123456789")
-            best = max(((c, tx, dy) for (tx, c), dy in zip(res, tries)
-                        if tx and c >= DIGIT_MIN_CONF and int(tx) >= MIN_TOWER_HP), default=None)
-            if best is None:
-                out.append(None)
-            else:
-                self._tower_dy[i] = best[2]
-                out.append(int(best[1]))
+            for dy in TOWER_DY:
+                if dy != dys[i]:
+                    crops.append(crop(ref, (l, max(0, t + dy), r, b + dy)))
+                    owners.append((i, dy))
+        res = self._digits(self.hp_m, crops, "0123456789") if crops else []
+        for i in retry:
+            cands = [(c, tx, dy) for (tx, c), (j, dy) in zip(res, owners) if j == i and ok(tx, c)]
+            text, conf = first[i]
+            if ok(text, conf):
+                cands.append((conf, text, dys[i]))          # the remembered height competes too
+            if not cands:
+                continue
+            best = max(cands, key=lambda x: x[0])
+            # a read that is another candidate with one digit missing (4824 -> 484) loses to it unless clearly surer
+            longer = [c for c in cands if len(c[1]) == len(best[1]) + 1
+                      and any(c[1][:k] + c[1][k + 1:] == best[1] for k in range(len(c[1])))]
+            if longer:
+                alt = max(longer, key=lambda x: x[0])
+                if alt[0] >= best[0] - 0.05:
+                    best = alt
+            self._tower_dy[i] = best[2]
+            out[i] = int(best[1])
         return out
 
     def reset_towers(self) -> None:

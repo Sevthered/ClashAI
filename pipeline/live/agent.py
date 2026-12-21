@@ -99,7 +99,7 @@ class TowerTracker:
     # HPFilter BIG_DROP): match 6 of 2026-12-21 read one tower as 2726 and 276 alternately (a dropped digit) and held
     # it at 9% for a minute, which the policy took as a tower to finish.
     BIG_DROP, BIG_DROP_AGREE = 1000.0, 0.03
-    MAX_HP = 6000.0                       # a read above this is a misread (match 6 read 23534); king max at level 15 ~5.8k
+    MAX_HP = 7500.0                       # a read above this is a misread (match 6 read 23534); king ~7032 at level 15
 
     def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0):
         self.pending_low: list[Optional[float]] = [None] * 6
@@ -109,10 +109,24 @@ class TowerTracker:
         self.higher_since: list[Optional[float]] = [None] * 6
         self.rubble_s, self.rubble_frac, self.recover_s = rubble_s, rubble_frac, recover_s
 
+    @staticmethod
+    def dropped_digit(v: float, ref: Optional[float]) -> bool:
+        """``v`` reads as ``ref`` with one digit missing (4824 -> 484, 2726 -> 276): the digit model's typical misread
+        (auto23, 2026-12-21: the enemy king read 484 for whole matches)."""
+        if ref is None:
+            return False
+        s, r = str(int(v)), str(int(round(ref)))
+        return len(r) == len(s) + 1 and any(r[:k] + r[k + 1:] == s for k in range(len(r)))
+
     def update(self, hp: list[Optional[int]], now: float) -> tuple[list[Optional[float]], list[bool]]:
         for i, v in enumerate(hp):
             if v is not None and v > self.MAX_HP:
                 v = None
+            if v is not None and i in (0, 3) and self.max[i] is not None and self.cur[i] is None \
+                    and self.dropped_digit(v, self.max[i]):
+                v = None                                     # a king's first read 484 against its derived max 4824
+            if v is not None and any(self.dropped_digit(v, ref) for ref in (self.cur[i], self.pending_low[i])):
+                v = None                                     # 2726 -> 276; a real fall never drops a whole digit place
             if v is not None:
                 if self.max[i] is None or (self.cur[i] is None and v > self.max[i]):
                     self.max[i] = float(v)
