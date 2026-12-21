@@ -47,3 +47,9 @@ def test_gift_pick_and_close_panels():
     img = np.zeros((1280, 720, 3), np.uint8)
     img[1040:1120, 200:520] = np.asarray(Image.open(DATA / "menus_gift_close.png").convert("RGB"))
     assert screen(img) == "gift_close"
+
+
+def test_gift_add_to_tree():
+    img = np.zeros((1280, 720, 3), np.uint8)
+    img[1040:1120, 200:520] = np.asarray(Image.open(DATA / "menus_gift_tree.png").convert("RGB"))
+    assert screen(img) == "gift_add"

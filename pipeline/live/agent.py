@@ -598,8 +598,8 @@ def run_live(a) -> int:
                     elif scr == "gift_pick" and a.gift_pick != "skip":   # operator's choice, inside the 6 s window
                         act, tap, wait = a.gift_pick.capitalize(), (NAUGHTY_TAP if a.gift_pick == "naughty"
                                                                     else NICE_TAP), 2.0
-                    elif scr == "gift_close":
-                        act, tap, wait = "Close", CLOSE_TAP, 1.5
+                    elif scr in ("gift_close", "gift_add"):     # Close / "Add to tree" (same spot)
+                        act, tap, wait = ("Close" if scr == "gift_close" else "Add to tree"), CLOSE_TAP, 1.5
                     elif scr == "result" and not gift_tapped and a.gift_pick != "skip":   # pick the gift first
                         act, tap, wait = "gift box", GIFT_TAP, 1.0
                         gift_tapped = True

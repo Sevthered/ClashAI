@@ -27,6 +27,7 @@ STAY_BOX, LEAVE_BOX, STAY_TAP = (120, 835, 310, 875), (410, 835, 600, 875), (215
 NAUGHTY_BOX, NICE_BOX = (110, 1000, 330, 1080), (390, 1000, 610, 1080)
 NAUGHTY_TAP, NICE_TAP = (220 / 720, 1043 / 1280), (500 / 720, 1043 / 1280)
 CLOSE_BOX, CLOSE_TAP = (260, 1050, 460, 1110), (360 / 720, 1078 / 1280)
+# After a pick that earned tokens the same spot holds a yellow "Add to tree" (255, 191, 88) instead of Close.
 
 
 def _frac(img: np.ndarray, box, test) -> float:
@@ -64,6 +65,10 @@ def ok_button(img: np.ndarray):
     return ((x0 + best_start + best / 2) / 720, (y0 + y1) / 2 / 1280)
 
 
+def _gold(p):
+    return (p[:, 0] > 220) & (p[:, 1] > 150) & (p[:, 1] < 225) & (p[:, 2] < 130)
+
+
 def _green(p):
     return (p[:, 1] > 180) & (p[:, 0] < 140) & (p[:, 2] < 150)
 
@@ -73,7 +78,7 @@ def _red(p):
 
 
 def screen(img: np.ndarray) -> str:
-    """'leave_popup' | 'gift_pick' | 'menu' | 'result' | 'gift_close' | 'other' for a 720x1280 RGB frame."""
+    """'leave_popup' | 'gift_pick' | 'result' | 'gift_close' | 'gift_add' | 'menu' | 'other' (720x1280 RGB)."""
     if img.shape[0] != 1280 or img.shape[1] != 720:
         return "other"
     if _frac(img, STAY_BOX, _green) >= MIN_FRAC and _frac(img, LEAVE_BOX, _red) >= MIN_FRAC:
@@ -84,6 +89,8 @@ def screen(img: np.ndarray) -> str:
         return "result"
     if _frac(img, CLOSE_BOX, _blue) >= 0.6:
         return "gift_close"
+    if _frac(img, CLOSE_BOX, _gold) >= 0.6:
+        return "gift_add"
     if _frac(img, BATTLE_BOX, _yellow) >= MIN_FRAC:
         return "menu"
     return "other"
