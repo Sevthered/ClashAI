@@ -129,6 +129,7 @@ class Detection:
     y: float
     score: float
     bab: str
+    held: bool = False                        # not read this time: carried from an earlier read (LivePolicy.coast)
 
 
 @dataclass

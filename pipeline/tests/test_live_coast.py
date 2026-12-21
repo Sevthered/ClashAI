@@ -1,0 +1,50 @@
+"""LivePolicy.coast: an enemy detection missed for one read is held; two missed reads drop it."""
+from types import SimpleNamespace
+
+from pipeline.live.agent import COAST_S, LivePolicy
+from pipeline.live.perception import Detection
+
+
+def _pol():
+    pol = LivePolicy.__new__(LivePolicy)        # no checkpoint: coast() uses only .tracks
+    pol.tracks = []
+    return pol
+
+
+def _reads(t, units):
+    return SimpleNamespace(t_sec=t, units=list(units))
+
+
+def _det(bab, x_tiles, y_tiles, side=1):
+    return Detection(bab, side, x_tiles / 18, y_tiles / 32, 0.9, bab)
+
+
+def test_one_missed_read_is_held_then_dropped():
+    pol = _pol()
+    assert pol.coast(_reads(10.0, [_det("sparky", 3.5, 15.0)])) == 0
+    r = _reads(10.5, [])
+    assert pol.coast(r) == 1
+    assert r.units[0].held and r.units[0].bab == "sparky"
+    r = _reads(10.0 + COAST_S + 0.25, [])        # second miss: past COAST_S from the last real read
+    assert pol.coast(r) == 0 and r.units == []
+
+
+def test_reread_nearby_is_not_duplicated():
+    pol = _pol()
+    pol.coast(_reads(10.0, [_det("hunter", 3.5, 15.0)]))
+    r = _reads(10.5, [_det("hunter", 4.5, 16.0)])
+    assert pol.coast(r) == 0 and len(r.units) == 1 and not r.units[0].held
+
+
+def test_other_name_or_far_does_not_count_as_reread():
+    pol = _pol()
+    pol.coast(_reads(10.0, [_det("sparky", 3.5, 15.0)]))
+    r = _reads(10.5, [_det("hunter", 3.5, 15.0), _det("sparky", 14.0, 15.0)])
+    assert pol.coast(r) == 1 and sum(u.held for u in r.units) == 1
+
+
+def test_my_units_are_never_held():
+    pol = _pol()
+    pol.coast(_reads(10.0, [_det("knight", 3.5, 20.0, side=0)]))
+    r = _reads(10.5, [])
+    assert pol.coast(r) == 0 and r.units == []

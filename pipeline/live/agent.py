@@ -47,6 +47,11 @@ LEAD_S, MAX_SPEED, VEL_MATCH_R = 0.5, 3.0, 2.0    # R2 review: lead = the measur
 # My own building can fire the detector's ENEMY channel (match 1: my X-Bow at tile (2.6, 20) read as theirs): an enemy
 # detection of a unit my cards make, within OWN_PLAY_R tiles of where I played that card in the last OWN_PLAY_S, is mine.
 OWN_PLAY_R, OWN_PLAY_S = 2.0, 40.0
+# Detector dropouts (match 11, 2:15: Sparky + Hunter at the left bridge missed for the one read the model chose on, so
+# it Logged a Skeleton instead): an enemy detection not re-read is held at its last (led) position for COAST_S, i.e.
+# through ONE missed read at the 0.5 s cadence (BuildABot unit_tracker coasts 0.6 s); a re-read is a same-name
+# detection within COAST_R tiles. Longer holds would feed dead units to the policy (training boards drop them at once).
+COAST_S, COAST_R = 0.75, 3.0
 PRINCESS_FULL_FALLBACK, KING_PER_PRINCESS = 3052.0, 4824.0 / 3052.0   # level 11 HP; king / princess ratio
 
 
@@ -171,6 +176,7 @@ class LivePolicy:
         self.lead_s = LEAD_S
         self.last_elixir: Optional[int] = None                  # the last elixir that read (an unread one holds it)
         self.prev_enemy: list = []                               # (t, bab, x_tiles, y_tiles) of the last read
+        self.tracks: list = []                                   # (t_last_read, Detection) of enemies, for coast()
         from .perception import game_data
         cards = game_data()["cards"]
         self.units_of = {c: set(cards[c].get("units") or []) for c in XBOW30_BAB}
@@ -211,6 +217,24 @@ class LivePolicy:
             big = max(big, float(np.hypot(nx - x, ny - y)))
         self.prev_enemy = [(t, d.bab, x, y) for d, x, y in cur]   # the MEASURED positions, not the led ones
         return {"moved": moved, "max_tiles": round(big, 2)}
+
+    def coast(self, reads) -> int:
+        """In place: add to ``reads.units`` each enemy last read within COAST_S seconds that this read lacks (no
+        same-name enemy within COAST_R tiles), flagged ``held``; returns how many. Call after ``lead`` (positions held
+        are the led ones) and after the opponent counter and the spell layer, which must see only real reads."""
+        from dataclasses import replace
+        t = float(reads.t_sec)
+        cur = [d for d in reads.units if d.side == 1]
+        held = []
+        for t0, p in self.tracks:
+            if not 0 < t - t0 <= COAST_S:
+                continue
+            if any(d.bab == p.bab and np.hypot((d.x - p.x) * 18, (d.y - p.y) * 32) <= COAST_R for d in cur):
+                continue
+            held.append((t0, p))
+        self.tracks = [(t, replace(d, held=False)) for d in cur] + held
+        reads.units.extend(replace(p, held=True) for _, p in held)
+        return len(held)
 
     def board(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR):
         from pipeline import obs_contract as OC
@@ -344,8 +368,9 @@ def _spell_json(e) -> dict:
 
 def _jsonable(r) -> dict:
     out = asdict(r)
-    out["units"] = [[u["bab"], u["side"], round(u["x"] * 18, 2), round(u["y"] * 32, 2), round(u["score"], 2)]
-                    for u in out["units"]]
+    row = lambda u: [u["bab"], u["side"], round(u["x"] * 18, 2), round(u["y"] * 32, 2), round(u["score"], 2)]
+    out["held_units"] = [row(u) for u in out["units"] if u.get("held")]   # carried, not read: kept out of "units"
+    out["units"] = [row(u) for u in out["units"] if not u.get("held")]
     return out
 
 
@@ -370,6 +395,8 @@ def run_offline(a) -> int:
             pol.own_fix(r)
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
             pol.lead(r)
+            if a.coast:
+                pol.coast(r)
             d = pol.decide(r, frac, alive, oe)
             plays += int(d["play"])
             log.write(json.dumps({"frame": f.name, "reads": _jsonable(r), "tower_frac": frac, "decision": d,
@@ -436,6 +463,7 @@ def run_live(a) -> int:
                 if not in_match:
                     in_match, towers = True, TowerTracker()
                     pol.done, pol.prev_hand, pol.prev_enemy, pol.last_elixir = [], None, [], None
+                    pol.tracks = []
                     opp.reset()
                     spells.reset()
                     clock.reset()
@@ -448,8 +476,9 @@ def run_live(a) -> int:
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
                 sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
                 led = pol.lead(r)                                   # after the counter / spells: they track measured
+                n_held = pol.coast(r) if a.coast else 0
                 d = pol.decide(r, frac, alive, oe)
-                rec = {"spells": [_spell_json(e) for e in sp], "lead": led,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
+                rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                        "decision": d, "opp_cycle": opp.cycle.state(),
                        "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
                 if d["play"] and not a.dry_run:
@@ -502,6 +531,8 @@ def main(argv=None) -> int:
                     help="move enemy units this many seconds along their velocity before the policy sees them (0 = off)")
     ap.add_argument("--no-log-guard", dest="log_guard", action="store_false",
                     help="let the model play The Log with no enemy ground unit in its path")
+    ap.add_argument("--no-coast", dest="coast", action="store_false",
+                    help="do not hold an enemy detection through one missed read")
     ap.add_argument("--save-frames", type=Path, default=None, help="also save phone frames (JPEG) here, for labelling")
     ap.add_argument("--save-fps", type=float, default=4.0)
     ap.add_argument("--no-opp-counter", dest="opp_counter", action="store_false",
