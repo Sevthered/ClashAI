@@ -194,3 +194,17 @@ def test_three_minions_over_reads_sharing_a_timer_second_are_minions():
     frames.append((36.0, []))
     plays = feed(det, frames)
     assert [p.card for p in plays] == ["minions"] and plays[0].n_bodies == 3
+
+
+def test_log_guard_needs_an_enemy_ground_unit_in_the_path():
+    from pipeline.live.agent import log_has_target
+    from pipeline.live.perception import Detection, game_data
+    fly = {u: bool(v.get("flying")) for u, v in game_data()["units"].items()}
+    tx, ty = 3.5, 17.5
+    minions = [Detection("minions", 1, (3 + i * 0.5) / 18, 15.0 / 32, 0.8, "minion") for i in range(3)]
+    assert not log_has_target(minions, tx, ty, fly)                    # air only: the Log cannot hit them
+    goblins = [Detection("goblins", 1, 3.0 / 18, 12.0 / 32, 0.8, "goblin")]
+    assert log_has_target(goblins, tx, ty, fly)
+    assert not log_has_target([Detection("goblins", 1, 9.0 / 18, 12.0 / 32, 0.8, "goblin")], tx, ty, fly)  # other lane
+    assert not log_has_target([Detection("goblins", 0, 3.0 / 18, 12.0 / 32, 0.8, "goblin")], tx, ty, fly)  # mine
+    assert not log_has_target([], tx, ty, fly)

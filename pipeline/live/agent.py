@@ -174,6 +174,8 @@ class LivePolicy:
         from .perception import game_data
         cards = game_data()["cards"]
         self.units_of = {c: set(cards[c].get("units") or []) for c in XBOW30_BAB}
+        self.flying = {u: bool(v.get("flying")) for u, v in game_data()["units"].items()}
+        self.log_guard = True
 
     def own_fix(self, reads) -> None:
         """In place: an ENEMY detection of a unit my cards make, within OWN_PLAY_R tiles of where I played that
@@ -260,7 +262,17 @@ class LivePolicy:
         allowed = self.E.allowed_slots(hand[0] & ready_slots, self.costs,
                                        float(reads.elixir if reads.elixir is not None else (self.last_elixir or 0)))
         d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False, device=self.device)
-        d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2))
+        guarded = None
+        if self.log_guard and d["play"] and d["slot"] == self.slot_of_bab["the_log"]:
+            x0, y0 = cell_xy(d["cell"], self.grid)
+            if not log_has_target(reads.units, x0 * 18, y0 * 32, self.flying):
+                guarded = d["cell"]
+                allowed = allowed.copy()
+                allowed[d["slot"]] = False                      # the model picks again without the Log, or waits
+                d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False,
+                                       device=self.device)
+        d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2),
+                 **({"log_guard_blocked_cell": guarded} if guarded is not None else {}))
         if d["play"]:
             x, y = cell_xy(d["cell"], self.grid)
             card0 = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
@@ -268,6 +280,17 @@ class LivePolicy:
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
             d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
         return d
+
+
+# The Log rolls ~10 tiles from where it lands toward the enemy side, 3.9 tiles wide, and hits only ground units and
+# buildings. Matches 2-9: of 54 Logs, 2 went at air-only swarms (5 Minions) and 13 at lanes with no enemy read at all.
+LOG_HALF_W, LOG_RANGE, LOG_BACK = 2.5, 11.0, 1.0
+
+
+def log_has_target(units, tx: float, ty: float, flying: dict) -> bool:
+    """Is an ENEMY ground unit or building in the Log's path from tile (tx, ty) (tiles from the top-left)?"""
+    return any(u.side == 1 and not flying.get(u.bab, False) and abs(u.x * 18 - tx) <= LOG_HALF_W
+               and ty - LOG_RANGE <= u.y * 32 <= ty + LOG_BACK for u in units)
 
 
 def open_lanes(frac, alive) -> list[str]:
@@ -369,6 +392,7 @@ def run_live(a) -> int:
     from .spells import SpellInference
     perc, pol, opp, spells = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir(), SpellInference()
     pol.lead_s = a.lead_s
+    pol.log_guard = a.log_guard
     clock = MatchClock()
     profile = load_device(a.device)
     warp = device_warp(profile, OC.load_deck("xbow30"))
@@ -475,6 +499,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="decide and log, never tap")
     ap.add_argument("--lead-s", type=float, default=LEAD_S,
                     help="move enemy units this many seconds along their velocity before the policy sees them (0 = off)")
+    ap.add_argument("--no-log-guard", dest="log_guard", action="store_false",
+                    help="let the model play The Log with no enemy ground unit in its path")
     ap.add_argument("--save-frames", type=Path, default=None, help="also save phone frames (JPEG) here, for labelling")
     ap.add_argument("--save-fps", type=float, default=4.0)
     ap.add_argument("--no-opp-counter", dest="opp_counter", action="store_false",
