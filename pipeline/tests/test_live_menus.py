@@ -23,3 +23,12 @@ def test_three_screens():
 
 def test_wrong_size_is_other():
     assert screen(np.zeros((640, 360, 3), np.uint8)) == "other"
+
+
+def test_trophy_road_result_has_ok_right_of_play_again():
+    from pipeline.live.menus import ok_button
+    img = np.zeros((1280, 720, 3), np.uint8)
+    img[960:1200, 200:700] = np.asarray(Image.open(DATA / "menus_result_trophy.png").convert("RGB"))
+    assert screen(img) == "result"
+    x, y = ok_button(img)
+    assert 440 <= x * 720 <= 500 and 1150 <= y * 1280 <= 1185

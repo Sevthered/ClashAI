@@ -534,7 +534,7 @@ def run_live(a) -> int:
             saver = FrameSaver(src, a.save_frames, a.save_fps).start() if a.save_frames else None
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
             next_nav, idle_since, warned = 0.0, time.monotonic(), False
-            from .menus import BATTLE_TAP, OK_TAP, screen
+            from .menus import BATTLE_TAP, ok_button, screen
             print("auto-queue: OK on the result screen, Battle on the menu" if a.auto_queue
                   else "waiting for a match (start it on the phone) ...", flush=True)
             while True:
@@ -551,7 +551,7 @@ def run_live(a) -> int:
                     scr = screen(fr.image)
                     more = not a.matches or matches + int(in_match) < a.matches
                     if scr == "result" or (scr == "menu" and more and not in_match):
-                        ctl.tap_frame(*(OK_TAP if scr == "result" else BATTLE_TAP))
+                        ctl.tap_frame(*(ok_button(fr.image) if scr == "result" else BATTLE_TAP))
                         next_nav, idle_since, warned = now + (3.0 if scr == "result" else 6.0), now, False
                         print(f"auto-queue: {scr} -> tap {'OK' if scr == 'result' else 'Battle'}", flush=True)
                         log.write(json.dumps({"event": "nav", "screen": scr, "time": time.time()}) + "\n")

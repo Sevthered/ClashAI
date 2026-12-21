@@ -14,9 +14,10 @@ _FOCUS = re.compile(r"mCurrentFocus=Window\{\S+ \S+ ([^/\s}]+)")
 
 def parse_focus(dumpsys: str) -> Optional[str]:
     """``dumpsys window`` text -> the focused window's package (None if none). The package is the part before '/':
-    a private-server copy keeps the official activity class name but has its own package."""
-    m = _FOCUS.search(dumpsys)
-    return m.group(1) if m else None
+    a private-server copy keeps the official activity class name but has its own package. The first non-null focus
+    of any display section counts."""
+    m = _FOCUS.findall(dumpsys)       # one mCurrentFocus per display section; some read "null" (2026-12-21 result screen)
+    return m[0] if m else None
 
 
 def foreground_package(adb: str, timeout: float = 3.0) -> Optional[str]:

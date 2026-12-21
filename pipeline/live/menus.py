@@ -14,6 +14,9 @@ import numpy as np
 BATTLE_BOX, BATTLE_TAP = (270, 975, 450, 1035), (360 / 720, 1004 / 1280)
 OK_BOX, OK_TAP = (320, 1150, 400, 1185), (360 / 720, 1168 / 1280)
 MIN_FRAC = 0.3
+# The Trophy Road result screen puts "Play Again" left of OK, so OK sits at x ~466, not 360: find the blue button in
+# the bottom band instead (columns of the band with >= OK_COL_FRAC blue rows; the widest run is the button).
+OK_BAND, OK_COL_FRAC, OK_MIN_W = (200, 1135, 700, 1200), 0.5, 80
 
 
 def _frac(img: np.ndarray, box, test) -> float:
@@ -30,11 +33,32 @@ def _blue(p):
     return (p[:, 2] > 200) & (p[:, 0] < 120) & (p[:, 1] > 120) & (p[:, 1] < 200)
 
 
+def ok_button(img: np.ndarray):
+    """Frame-normalised centre of the blue OK button in the bottom band, or None."""
+    x0, y0, x1, y1 = OK_BAND
+    band = img[y0:y1, x0:x1].astype(np.int32)
+    blue = _blue(band.reshape(-1, 3)).reshape(band.shape[:2])
+    cols = blue.mean(axis=0) >= OK_COL_FRAC
+    best, run, start, best_start = 0, 0, 0, 0
+    for i, c in enumerate(cols):
+        if c:
+            if run == 0:
+                start = i
+            run += 1
+            if run > best:
+                best, best_start = run, start
+        else:
+            run = 0
+    if best < OK_MIN_W:
+        return None
+    return ((x0 + best_start + best / 2) / 720, (y0 + y1) / 2 / 1280)
+
+
 def screen(img: np.ndarray) -> str:
     """'menu' | 'result' | 'other' for a 720x1280 RGB frame."""
     if img.shape[0] != 1280 or img.shape[1] != 720:
         return "other"
-    if _frac(img, OK_BOX, _blue) >= MIN_FRAC:
+    if ok_button(img) is not None:
         return "result"
     if _frac(img, BATTLE_BOX, _yellow) >= MIN_FRAC:
         return "menu"
