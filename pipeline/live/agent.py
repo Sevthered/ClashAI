@@ -174,6 +174,12 @@ class LivePolicy:
         d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2))
         if d["play"]:
             x, y = cell_xy(d["cell"], self.grid)
+            # tap the centre of the TILE the cell lies in: the game places on whole tiles, and a half-tile cell centre
+            # sits 0.25 tile (~6 px) from a tile edge. Match 5's X-Bow (cell 1409 -> 12.25 tiles from my back wall)
+            # landed on the 12/11 tile boundary; 11.5 is out of range of the enemy princess (RoyaleSim: 0 damage in
+            # 20 s), 12.5 is the pros' lock spot (2,440).
+            x = (np.floor(x * 18) + 0.5) / 18
+            y = (np.floor(y * 32) + 0.5) / 32
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
             d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
         return d
