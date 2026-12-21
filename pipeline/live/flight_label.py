@@ -1,5 +1,5 @@
-"""Auto-label Goblin Barrels in flight (and later Miner tunnels) on the agent's saved frames
-(research/2026-12-21-barrel-miner/PLAN.md, S1).
+"""Auto-label Goblin Barrels in flight, Barbarian Barrels rolling (and later Miner tunnels) on the agent's saved
+frames (research/2026-12-21-barrel-miner/PLAN.md, S1).
 
 A barrel flies from the enemy king tower in a straight line to where its goblins land. The decision log says where
 and when the goblins were first read (``landings``); the frames saved before that (agent ``--save-frames``, file name
@@ -7,6 +7,9 @@ and when the goblins were first read (``landings``); the frames saved before tha
 moving object is what differs from the window's per-pixel median (the barrel passes each pixel only briefly), inside
 a corridor around the segment; the largest such blob is the barrel. Boxes whose progress along the path does not
 increase with time are dropped.
+
+A Barbarian Barrel rolls straight down the board (towards me) from where it was cast and breaks into one Barbarian
+where it stops, ``BB_ROLL`` tiles on: its path is (x, y - BB_ROLL) -> the lone Barbarian's first read.
 
     python -m pipeline.live.flight_label --log data/live_logs/auto18.jsonl --frames data/live_frames/a18 \\
         --out data/flight_labels/auto18.json --montage /tmp/m.jpg
@@ -25,13 +28,15 @@ ENEMY_KING_PX = (359.0, 234.0)       # mi9se_720x1280: board (9, 3) through the 
 DEEP_Y = 17.0                         # tiles from the top: my half
 BARREL_Y = 23.0                       # barrels are aimed at my princess towers (y ~25.5)
 GROUP_R = 3.0
+BB_MIN_Y = 14.0                       # a Barbarian Barrel's Barbarian first read at least this deep (river ~15-16)
+BB_ROLL = 4.5                         # tiles rolled before it breaks (assumed card stat; check on frames)
 WINDOW_S, AFTER_S = 3.2, 0.2
 CORRIDOR_PX, DIFF_T, MIN_AREA, END_SKIP = 70.0, 40, 350, 0.08
 
 
 @dataclass
 class Landing:
-    kind: str                         # "barrel" | "miner"
+    kind: str                         # "barrel" | "miner" | "barb_barrel"
     t_host: float                     # host monotonic s of the read that first showed it
     t_sec: float
     x: float                          # tiles
@@ -51,13 +56,15 @@ class FlightBox:
 def landings(rows: Sequence[dict]) -> list[Landing]:
     """Barrel: a plain goblin first read at y >= BARREL_Y (beside my princess towers, where barrels are aimed) with no
     goblin within GROUP_R tiles on the two reads before. Goblin Giant's spear goblins drop at the bridge (auto18) and
-    a walking goblin is seen before it gets there, so neither counts. Miner: first Miner read in my half."""
+    a walking goblin is seen before it gets there, so neither counts. Miner: first Miner read in my half.
+    Barbarian Barrel: a new Barbarian at y >= BB_MIN_Y that stays ALONE (no other Barbarian within GROUP_R on that
+    read or the next; the Barbarians card drops five)."""
     out: list[Landing] = []
     hist: list = []                   # the last two reads' enemy units
-    for r in rows:
-        if "reads" not in r:
-            continue
+    reads = [r for r in rows if "reads" in r]
+    for i, r in enumerate(reads):
         en = [u for u in r["reads"]["units"] if u[1] == 1]
+        nxt = [u for u in reads[i + 1]["reads"]["units"] if u[1] == 1] if i + 1 < len(reads) else []
         th, ts = float(r["t_host"]), float(r["reads"]["t_sec"])
         for u in en:
             seen = any(p[0] == u[0] and np.hypot(p[2] - u[2], p[3] - u[3]) < GROUP_R for h in hist for p in h)
@@ -67,6 +74,11 @@ def landings(rows: Sequence[dict]) -> list[Landing]:
                 out.append(Landing("miner", th, ts, float(u[2]), float(u[3])))
             elif u[0] == "goblin" and u[3] >= BARREL_Y:
                 out.append(Landing("barrel", th, ts, float(u[2]), float(u[3])))
+            elif u[0] == "barbarian" and u[3] >= BB_MIN_Y:
+                near = lambda us: sum(p[0] == "barbarian" and np.hypot(p[2] - u[2], p[3] - u[3]) < GROUP_R
+                                      for p in us)
+                if near(en) <= 1 and near(nxt) <= 1:
+                    out.append(Landing("barb_barrel", th, ts, float(u[2]), float(u[3])))
         hist = (hist + [en])[-2:]
     out.sort(key=lambda l: l.t_host)
     dedup: list[Landing] = []
@@ -84,6 +96,15 @@ def _seg_dist(px: np.ndarray, py: np.ndarray, a: tuple, b: tuple) -> tuple[np.nd
     return np.hypot(px - (ax + t * dx), py - (ay + t * dy)), t
 
 
+def path_start(l: Landing, warp, W: int = 720, H: int = 1280) -> tuple[float, float]:
+    """Frame px where landing ``l``'s object started: the enemy king tower for a Goblin Barrel (and Miner), the
+    cast point BB_ROLL tiles above the Barbarian for a Barbarian Barrel."""
+    if l.kind != "barb_barrel":
+        return ENEMY_KING_PX
+    fx, fy = warp.board_to_frame(l.x / 18.0, max(0.0, l.y - BB_ROLL) / 32.0)
+    return (fx * W, fy * H)
+
+
 def label_landing(l: Landing, frames: Sequence[Path], warp, load) -> list[FlightBox]:
     """Boxes of the flying object on ``frames`` (all frame paths, sorted) before landing ``l``. ``warp``: board ->
     frame (``BoardWarp``); ``load(path) -> HxWx3 uint8``."""
@@ -99,7 +120,7 @@ def label_landing(l: Landing, frames: Sequence[Path], warp, load) -> list[Flight
     H, W = imgs.shape[1:3]
     land = (fx * W, fy * H)
     yy, xx = np.mgrid[0:H, 0:W]
-    dist, prog = _seg_dist(xx, yy, ENEMY_KING_PX, land)
+    dist, prog = _seg_dist(xx, yy, path_start(l, warp, W, H), land)
     corridor = (dist <= CORRIDOR_PX) & (prog > END_SKIP) & (prog < 1.0 - END_SKIP)
     out: list[FlightBox] = []
     for f, im in zip(sel, imgs):
@@ -202,6 +223,7 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="mi9se_720x1280")
     ap.add_argument("--detector", type=Path, default=None,
                     help="flight_det model.pt: label from its peaks on the path (detector-assisted) instead of differencing")
+    ap.add_argument("--kinds", nargs="+", default=["barrel", "miner", "barb_barrel"])
     a = ap.parse_args(argv)
     from PIL import Image, ImageDraw
     from pipeline import obs_contract as OC
@@ -225,6 +247,8 @@ def main(argv=None) -> int:
     result = []
     tiles = []
     for l in landings(rows):
+        if l.kind not in a.kinds:
+            continue
         if l.kind == "barrel" and a.detector is not None:
             boxes = label_landing_det(l, frames, warp, load, detect)
         else:

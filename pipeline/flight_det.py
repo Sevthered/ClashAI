@@ -78,8 +78,8 @@ class Sample:
     t_sec: Optional[float] = None
 
 
-def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Sequence[Path]):
-    """-> (positives, negatives) Samples."""
+def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Sequence[Path], kind: str = "barrel"):
+    """-> (positives, negatives) Samples of landings of ``kind`` (one model per kind)."""
     pos: list[Sample] = []
     neg: list[Sample] = []
     ev = 0
@@ -89,7 +89,7 @@ def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Seq
         windows = []
         for item in data:
             l = item["landing"]
-            if l["kind"] != "barrel":
+            if l.get("kind") != kind:
                 continue
             end = l["t_host"] * 1000
             windows.append((end - WIN_BEFORE_S * 1000, end + WIN_AFTER_S * 1000))
@@ -196,7 +196,7 @@ def train(a) -> int:
             cache[p] = to_input(np.asarray(Image.open(p).convert("RGB"))).astype(np.float16)
         return cache[p].astype(np.float32)
 
-    pos, neg = build(a.labels, a.frames, a.neg_frames)
+    pos, neg = build(a.labels, a.frames, a.neg_frames, a.kind)
     hold_dirs = {str(Path(d)) for d in a.holdout_frames}
     hold = [s for s in pos if (s.t_sec is not None and s.t_sec >= a.holdout_after) or str(s.path.parent) in hold_dirs]
     tr_pos = [s for s in pos if s not in hold]
@@ -226,7 +226,7 @@ def train(a) -> int:
             if r < 0.35:
                 s = tr_pos[rng.randrange(len(tr_pos))]
                 x, c = inp(s.path), s.centres
-            elif r < 0.65:
+            elif r < 0.65 and a.kind == "barrel":   # synthetic paths are king -> target arcs: barrels only
                 x, c = paster.paste(inp(tr_neg[rng.randrange(len(tr_neg))].path), rng)
             else:
                 x, c = inp(tr_neg[rng.randrange(len(tr_neg))].path), []
@@ -287,6 +287,7 @@ def main(argv=None) -> int:
     t.add_argument("--holdout-after", type=float, default=1e9, help="landings at t_sec >= this are held out")
     t.add_argument("--holdout-frames", type=Path, nargs="*", default=[], help="frame dirs held out whole (test)")
     t.add_argument("--neg-holdout", type=float, default=0.3, help="last share of each other dir's negatives -> val")
+    t.add_argument("--kind", default="barrel", choices=["barrel", "barb_barrel", "miner"])
     t.add_argument("--out", type=Path, required=True)
     t.add_argument("--steps", type=int, default=1500)
     t.add_argument("--bs", type=int, default=32)
