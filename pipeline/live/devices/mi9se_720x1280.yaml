@@ -1,0 +1,33 @@
+# Device profile: Xiaomi Mi 9 SE run at `adb shell wm size 720x1280` + `wm density 240` (16:9), the layout
+# ClashRoyaleBuildABot's screen models were trained on. Revert with `wm size reset` and `wm density 396`
+# (396 was this phone's own override before these tests; `wm density reset` would give 440).
+#
+# Geometry is BuildABot's (MIT), constants/device_screen.py for the 720x1280 display: tiles 32.56 x 26.23 px,
+# tile (0, 0) bottom-left with its left edge at x 65.5 and its bottom edge 284.9 px above the screen bottom
+# (y 995.1). So the board's 18 x 32 tiles span x 65.5-651.6 and y 155.7-995.1 (top = enemy back wall).
+# Frame-normalised: px = (65.5 + 32.56 tx) / 720, py = (155.7 + 26.23 ty) / 1280, ty counted from the TOP.
+# Tower anchors are footprint centres on that grid (princess tile (3.5 | 14.5, 6.5), king (9, 3) from each
+# back wall), so BoardWarp is the plain affine above. NOT yet checked on our own frames: verify before taps.
+device:
+  name: mi9se_720
+  width: 720
+  height: 1280
+
+sim:
+  board:
+    tiles_x: 18
+    tiles_y: 32
+    king_tile: [9.0, 3.0]
+    princess_tile: [3.5, 6.5]
+
+env:
+  my_towers:    [[0.2493, 0.6442], [0.7467, 0.6442], [0.4980, 0.7159]]   # L princess, R princess, king
+  enemy_towers: [[0.2493, 0.2548], [0.7467, 0.2548], [0.4980, 0.1831]]
+  board_edges: {top: 0.1216, river: 0.4496, bottom: 0.7774, left: 0.0910, right: 0.9050}
+  arena_region: [0.0910, 0.1216, 0.9050, 0.7774]
+
+# Card face centres: BuildABot's 368x652 CARD_BOXES (87 + 66 i, 546)-(148 + 66 i, 622) and NEXT_CARD_BOX
+# (27, 610, 55, 645), scaled to the screen.
+hand:
+  slots: [[0.3193, 0.8957], [0.4986, 0.8957], [0.6780, 0.8957], [0.8573, 0.8957]]
+  next: [0.1114, 0.9624]

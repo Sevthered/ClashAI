@@ -1,0 +1,335 @@
+"""The live player: phone frames -> screen reads -> the generalist policy -> taps.
+
+    python -m pipeline.live.agent --ckpt models/gen_sweep_d256x4_s0.pt --dry-run        # decide, never tap
+    python -m pipeline.live.agent --ckpt models/gen_sweep_d256x4_s0.pt                  # play
+    python -m pipeline.live.agent --ckpt ... --frames DIR                               # offline, on record.py frames
+
+The operator starts each match; this never navigates menus. While the timer reads (``Perception``: a battle),
+every ``--decide-every`` seconds it builds the obs contract's ``BoardState`` from the reads (units at their feet,
+hand / next, elixir pips, tower HP fractions, the clock from the on-screen timer), turns it into the GenModel row
+exactly as the simulator path does (``to_tokens`` -> ``GenPolicy.row``; my last 3 accepted plays as ``past``),
+and decides with ``live_decide`` (gate vs ``--tau``, card argmax over AFFORDABLE + READY hand cards, then the
+card's cell argmax). A play taps the hand position holding that card, then the cell centre. It counts as accepted
+when the hand position empties within ``--confirm-s``; otherwise it is logged as unconfirmed and not put in
+``past``. Phone at ``wm size 720x1280`` + ``wm density 240`` (devices/mi9se_720x1280.yaml).
+
+Every decision is one JSON line in ``--log`` (reads, p_gate, decision, taps), so a match can be audited after.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+XBOW30_ENGINE = ["Xbow", "Tesla@evolution", "Knight@hero", "Archer@evolution", "Fireball", "Skeletons",
+                 "ElectroSpirit", "Log"]
+XBOW30_BAB = ["x_bow", "tesla", "knight", "archers", "fireball", "skeletons", "electro_spirit", "the_log"]
+COSTS = {"x_bow": 6, "tesla": 4, "knight": 3, "archers": 3, "fireball": 4, "skeletons": 1, "electro_spirit": 1,
+         "the_log": 2}
+# What the training rows always carried (measured on data/gen/xbow30_ft_ws80.npz, 2026-12-21): unit hp known (flag 1),
+# deploying / age unknown, conf exactly 1.0, opponent elixir known (mean 5.8), my elixir flagged exact, every tower's hp
+# known. The first live match fed the detector score as conf, hp / opp elixir / tower hp as unknown, elixir as inexact;
+# the gate sat at 0.14-0.28 with 4-8 elixir while towers fell (8% of decisions above tau 0.35). Matching the training
+# rows on that match's logged reads: 25%.
+OPP_ELIXIR_PRIOR = 5.8
+# My own building can fire the detector's ENEMY channel (match 1: my X-Bow at tile (2.6, 20) read as theirs): an enemy
+# detection of a unit my cards make, within OWN_PLAY_R tiles of where I played that card in the last OWN_PLAY_S, is mine.
+OWN_PLAY_R, OWN_PLAY_S = 2.0, 40.0
+PRINCESS_FULL_FALLBACK, KING_PER_PRINCESS = 3052.0, 4824.0 / 3052.0   # level 11 HP; king / princess ratio
+
+
+class TowerTracker:
+    """Tower HP fractions from noisy digit reads: max HP = the first reading of each tower (a king shows no number
+    until hit: its max = princess max x 4824/3052, same level); a lower reading is taken at once; a HIGHER one only
+    once readings above the current value have held for ``recover_s`` (BuildABot HPFilter's RECOVER_SECONDS: a misread
+    low value, or a wrong rubble call, is undone; match 3 of 2026-12-21 kept a princess at 0 while it read 2572); a
+    missing read keeps the last value; a princess unread for ``rubble_s`` after being damaged below ``rubble_frac``
+    counts as destroyed (0)."""
+
+    def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0):
+        self.max = [None] * 6
+        self.cur: list[Optional[float]] = [None] * 6
+        self.unread_since: list[Optional[float]] = [None] * 6
+        self.higher_since: list[Optional[float]] = [None] * 6
+        self.rubble_s, self.rubble_frac, self.recover_s = rubble_s, rubble_frac, recover_s
+
+    def update(self, hp: list[Optional[int]], now: float) -> tuple[list[Optional[float]], list[bool]]:
+        for i, v in enumerate(hp):
+            if v is not None:
+                if self.max[i] is None or (self.cur[i] is None and v > self.max[i]):
+                    self.max[i] = float(v)
+                if self.cur[i] is None or v <= self.cur[i]:
+                    self.cur[i] = float(v)
+                    self.higher_since[i] = None
+                elif self.higher_since[i] is None:
+                    self.higher_since[i] = now
+                elif now - self.higher_since[i] >= self.recover_s and v <= self.max[i]:
+                    self.cur[i] = float(v)
+                    self.higher_since[i] = None
+                self.unread_since[i] = None
+            elif self.unread_since[i] is None:
+                self.unread_since[i] = now
+        for side in (0, 3):                                   # kings: derive max from a princess of that side
+            if self.max[side] is None:
+                pm = [self.max[j] for j in (side + 1, side + 2) if self.max[j] is not None]
+                self.max[side] = (max(pm) if pm else PRINCESS_FULL_FALLBACK) * KING_PER_PRINCESS
+        frac, alive = [], []
+        for i in range(6):
+            m, c = self.max[i], self.cur[i]
+            f = None if c is None else max(0.0, min(1.0, c / m))
+            gone = (i not in (0, 3) and f is not None and f < self.rubble_frac and self.unread_since[i] is not None
+                    and now - self.unread_since[i] >= self.rubble_s)
+            if gone:
+                f, self.cur[i] = 0.0, 0.0
+            frac.append(1.0 if (f is None and i in (0, 3)) else f)
+            alive.append(not (f is not None and f <= 0.0))
+        return frac, alive
+
+
+class LivePolicy:
+    def __init__(self, ckpt: Path, *, tau: float, device: str = "cpu"):
+        from pipeline import e1_eval as E
+        from pipeline import vocab
+        self.E = E
+        self.policy, self.info = E.load_policy(ckpt, device)
+        if not self.info.get("gen"):
+            raise SystemExit(f"{ckpt} is not a generalist (GenModel) checkpoint")
+        self.grid = self.info["grid"]
+        self.tau, self.device = tau, device
+        self.deck = E.selfplay_deck(XBOW30_ENGINE)
+        self.slot_of_bab = {k: self.deck.slot_of(k) for k in XBOW30_BAB}
+        if sorted(self.slot_of_bab.values()) != list(range(8)):
+            raise RuntimeError(f"deck slots do not cover the hand names: {self.slot_of_bab}")
+        ix = {self.deck.slot_of(vocab.engine_key(n)): i for i, n in enumerate(XBOW30_ENGINE)}
+        self.slot_card, self.slot_form = self.policy.slot_ident(XBOW30_ENGINE, ix)
+        self.costs = [float(COSTS[next(k for k, s in self.slot_of_bab.items() if s == slot)]) for slot in range(8)]
+        self.done: list[tuple[int, int, float, float]] = []    # my accepted plays (tick, slot, x, y)
+        self.prev_hand: Optional[list] = None                   # the previous read's hand (stability check)
+        from .perception import game_data
+        cards = game_data()["cards"]
+        self.units_of = {c: set(cards[c].get("units") or []) for c in XBOW30_BAB}
+
+    def own_fix(self, reads) -> None:
+        """In place: an ENEMY detection of a unit my cards make, within OWN_PLAY_R tiles of where I played that
+        card in the last OWN_PLAY_S seconds, is mine (call once per read, before the board and the counter)."""
+        t_now = float(reads.t_sec)
+        card_of_slot = {sl: k for k, sl in self.slot_of_bab.items()}
+        recent = [(card_of_slot[sl], x, y) for tk, sl, x, y in self.done if t_now - tk / 20.0 <= OWN_PLAY_S]
+        for d in reads.units:
+            if d.side == 1 and any(d.bab in self.units_of[c] and np.hypot((d.x - x) * 18, (d.y - y) * 32) <= OWN_PLAY_R
+                                   for c, x, y in recent):
+                d.side = 0
+
+    def board(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR):
+        from pipeline import obs_contract as OC
+        units = []
+        for d in reads.units:
+            if d.key is None:
+                continue
+            cls = OC._fold_evo(d.key)
+            units.append(OC.Unit(cls, d.side, d.x, d.y, 1.0, None, None, 1.0))
+        spells = tuple(u for u in units if OC.vocab.is_spell(u.cls))
+        units = tuple(u for u in units if not OC.vocab.is_spell(u.cls))
+        towers = []
+        for i, (side, (kind, lane)) in enumerate([(s, kl) for s in (0, 1) for kl in OC.TOWER_ORDER]):
+            f = 1.0 if frac[i] is None else frac[i]          # never read yet: full (training never had unknown hp)
+            towers.append(OC.Tower(side, kind, lane, f if alive[i] else 0.0, alive[i]))
+        t = float(reads.t_sec)
+        dbl, ot = OC._phase(t)
+        hand = tuple(self.deck.card_ids[self.slot_of_bab[c]] if c else -1 for c in reads.hand)
+        nxt = self.deck.card_ids[self.slot_of_bab[reads.next_card]] if reads.next_card else -1
+        return OC.BoardState(source="live", t_sec=t, t_source="timer", double_elixir=dbl, overtime=ot,
+                             my_elixir=min(10.0, float(reads.elixir or 0) + (0.5 if (reads.elixir or 0) < 10 else 0.0)),
+                             my_elixir_exact=True, opp_elixir=float(opp_elixir),
+                             my_hand=hand, my_next=nxt, towers=tuple(towers), units=units, spells=spells,
+                             deck=self.deck.card_ids)
+
+    def decide(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR) -> dict:
+        """``reads`` after ``own_fix``; ``opp_elixir`` from ``opp_plays.LiveOppElixir`` (or the prior)."""
+        from pipeline import obs_contract as OC
+        from pipeline.dataset import _past
+        from pipeline.model_v3 import cell_xy
+        bs = self.board(reads, frac, alive, opp_elixir)
+        tick = int(round(bs.t_sec * 20))
+        tok, mask, sc = OC.to_tokens(bs, self.E.MAX_U)
+        past = _past(self.done, tick)
+        row = self.policy.row(tok, mask, sc, past, self.slot_card, self.slot_form)
+        enc, heads, pp, hand = self.policy.forward_batch([row], self.device)
+        p = float(pp[0])
+        ready_slots = np.zeros(8, bool)
+        # a card is playable only if the LAST read showed it at the same position too: the reader misnames cards
+        # mid-animation (the opening deal; a card sliding in after a play), and one bad read must not become a tap
+        stable = self.prev_hand
+        self.prev_hand = list(reads.hand)
+        for pos, c in enumerate(reads.hand):
+            if c and reads.ready[pos] and stable is not None and stable[pos] == c:
+                ready_slots[self.slot_of_bab[c]] = True
+        allowed = self.E.allowed_slots(hand[0] & ready_slots, self.costs, float(reads.elixir or 0))
+        d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False, device=self.device)
+        d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2))
+        if d["play"]:
+            x, y = cell_xy(d["cell"], self.grid)
+            card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
+            d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
+        return d
+
+
+def open_lanes(frac, alive) -> list[str]:
+    """My princess lanes that are down (their pockets are deployable for the opponent)."""
+    return [lane for lane, i in (("L", 1), ("R", 2)) if not alive[i] or (frac[i] is not None and frac[i] <= 0)]
+
+
+def _jsonable(r) -> dict:
+    out = asdict(r)
+    out["units"] = [[u["bab"], u["side"], round(u["x"] * 18, 2), round(u["y"] * 32, 2), round(u["score"], 2)]
+                    for u in out["units"]]
+    return out
+
+
+def run_offline(a) -> int:
+    from PIL import Image
+    from .perception import Perception
+    from .opp_plays import LiveOppElixir
+    perc, pol, towers, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), TowerTracker(), LiveOppElixir()
+    files = sorted(Path(a.frames).glob("frame_*.png"))
+    plays = 0
+    with open(a.log, "w", encoding="utf-8") as log:
+        for f in files[:: a.every]:
+            now = int(f.stem.split("_")[2]) / 1000.0
+            img = np.asarray(Image.open(f).convert("RGB"))
+            r = perc.read(img)
+            if not r.in_battle:
+                continue
+            frac, alive = towers.update(r.tower_hp, now)
+            pol.own_fix(r)
+            oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
+            d = pol.decide(r, frac, alive, oe)
+            plays += int(d["play"])
+            log.write(json.dumps({"frame": f.name, "reads": _jsonable(r), "tower_frac": frac, "decision": d,
+                                  "opp_cycle": opp.cycle.state()}) + "\n")
+            if d["play"]:
+                pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))   # offline: assume it took
+            print(f"{f.name} t={r.t_sec} el={r.elixir} hand={r.hand} p={d['p_gate']:.2f} -> "
+                  f"{('PLAY ' + d['card'] + ' @(%.2f,%.2f)' % (d['x'], d['y'])) if d['play'] else d['why']}")
+    print(f"{plays} plays over {len(files[:: a.every])} frames -> {a.log}")
+    return 0
+
+
+def run_live(a) -> int:
+    from .capture import FrameSource
+    from .control import Controller, device_warp, load_device
+    from .perception import Perception, to_ref
+    from .scrcpy_link import ScrcpyLink
+    from pipeline import obs_contract as OC
+    from .opp_plays import LiveOppElixir
+    perc, pol, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir()
+    profile = load_device(a.device)
+    warp = device_warp(profile, OC.load_deck("xbow30"))
+    log = open(a.log, "a", encoding="utf-8")
+    matches = 0
+    with ScrcpyLink(max_size=1280, control=not a.dry_run) as link:
+        src = FrameSource(link).start()
+        try:
+            if src.wait_newer(0, timeout=10) is None:
+                print("no frame from the phone within 10 s")
+                return 2
+            if src.stream_size != (720, 1280):
+                print(f"stream is {src.stream_size}, expected 720x1280: run `adb shell wm size 720x1280` first")
+                return 2
+            ctl = Controller(link.send, lambda: src.stream_size, profile, warp)
+            towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
+            print("waiting for a match (start it on the phone) ...", flush=True)
+            while True:
+                now = time.monotonic()
+                if now < next_t:
+                    time.sleep(min(0.02, next_t - now))
+                    continue
+                next_t = now + a.decide_every
+                fr = src.latest()
+                if fr is None:
+                    continue
+                r = perc.read(fr.image)
+                if not r.in_battle:
+                    if in_match and now - last_battle > a.end_after_s:
+                        in_match = False
+                        matches += 1
+                        print(f"match {matches} over (no timer for {a.end_after_s:.0f} s)", flush=True)
+                        log.write(json.dumps({"event": "match_end", "n": matches, "time": time.time()}) + "\n")
+                        log.flush()
+                        if a.matches and matches >= a.matches:
+                            return 0
+                    continue
+                last_battle = now
+                if not in_match:
+                    in_match, towers = True, TowerTracker()
+                    pol.done, pol.prev_hand = [], None
+                    opp.reset()
+                    print("match started", flush=True)
+                    log.write(json.dumps({"event": "match_start", "time": time.time()}) + "\n")
+                frac, alive = towers.update(r.tower_hp, now)
+                pol.own_fix(r)
+                oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
+                d = pol.decide(r, frac, alive, oe)
+                rec = {"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
+                       "decision": d, "opp_cycle": opp.cycle.state(),
+                       "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
+                if d["play"] and not a.dry_run:
+                    pos = d["hand_pos"]
+                    card_px, cell_px = ctl.play(pos, d["x"], d["y"])
+                    rec.update(card_px=card_px, cell_px=cell_px)
+                    ok = False
+                    t_end = time.monotonic() + a.confirm_s
+                    while time.monotonic() < t_end:
+                        time.sleep(0.1)
+                        f2 = src.latest()
+                        if f2 is None or f2.index == fr.index:
+                            continue
+                        h2, _, _ = perc.read_cards(to_ref(f2.image))
+                        if h2[pos] != d["card"]:
+                            ok = True
+                            break
+                    rec["accepted"] = ok
+                    if ok:
+                        pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))
+                    pol.prev_hand = None                        # the hand changes after a play: re-establish
+                    next_t = time.monotonic() + a.decide_every
+                log.write(json.dumps(rec) + "\n")
+                log.flush()
+                if d["play"]:
+                    print(f"t={r.t_sec:.0f} el={r.elixir} p={d['p_gate']:.2f} PLAY {d['card']} @({d['x']:.2f},"
+                          f"{d['y']:.2f}){'' if a.dry_run else (' ok' if rec.get('accepted') else ' UNCONFIRMED')}",
+                          flush=True)
+        except KeyboardInterrupt:
+            print("stopped")
+        finally:
+            src.stop()
+            log.close()
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--ckpt", type=Path, required=True)
+    ap.add_argument("--tau", type=float, default=0.35, help="gate threshold (search_s0's plain arm: 0.35)")
+    ap.add_argument("--decide-every", type=float, default=0.5)
+    ap.add_argument("--confirm-s", type=float, default=1.2)
+    ap.add_argument("--end-after-s", type=float, default=8.0)
+    ap.add_argument("--matches", type=int, default=1, help="stop after this many matches (0 = run until Ctrl-C)")
+    ap.add_argument("--device", default="mi9se_720x1280")
+    ap.add_argument("--dry-run", action="store_true", help="decide and log, never tap")
+    ap.add_argument("--no-opp-counter", dest="opp_counter", action="store_false",
+                    help="feed the fixed opponent-elixir prior instead of the screen counter")
+    ap.add_argument("--frames", type=Path, default=None, help="offline: run on record.py frames instead of the phone")
+    ap.add_argument("--every", type=int, default=1)
+    ap.add_argument("--log", type=Path, default=Path("live_decisions.jsonl"))
+    a = ap.parse_args(argv)
+    return run_offline(a) if a.frames else run_live(a)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

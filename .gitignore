@@ -14,3 +14,6 @@ graphify-out/
 .DS_Store
 Thumbs.db
 scratchpad/
+
+# downloaded model weights (checkpoints, BuildABot ONNX models and reference source)
+models/
