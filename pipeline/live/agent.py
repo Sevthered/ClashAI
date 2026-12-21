@@ -549,6 +549,8 @@ def run_live(a) -> int:
     pol.log_guard = a.log_guard
     pol.threat_guard, pol.siege_reserve, pol.reserve = a.threat_guard, a.siege_reserve, a.reserve
     pol.wincon_guard = a.wincon_guard
+    import queue
+    cr_q: queue.Queue = queue.Queue()                    # battle-log thread -> main loop (the only log writer)
     clock = MatchClock()
     profile = load_device(a.device)
     warp = device_warp(profile, OC.load_deck("xbow30"))
@@ -623,8 +625,17 @@ def run_live(a) -> int:
                         print(f"match {matches} over (no timer for {a.end_after_s:.0f} s)", flush=True)
                         log.write(json.dumps({"event": "match_end", "n": matches, "time": time.time()}) + "\n")
                         log.flush()
+                        if a.cr_tag:                     # official battle log: real result, mode, opponent deck
+                            import threading
+                            from .cr_api import pull_after_match
+                            threading.Thread(target=pull_after_match, args=(a.cr_tag, cr_q), daemon=True).start()
                         if a.matches and matches >= a.matches:
                             return 0
+                    while not cr_q.empty():                  # results of the battle-log thread (written here: one writer)
+                        ev = cr_q.get()
+                        print(f"battlelog: {ev.get('summary') or ev.get('error')}", flush=True)
+                        log.write(json.dumps({k: v for k, v in ev.items() if k != "summary"}) + "\n")
+                        log.flush()
                     continue
                 last_battle = idle_since = now
                 r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
@@ -712,6 +723,8 @@ def main(argv=None) -> int:
                     help="let the model play The Log with no enemy ground unit in its path")
     ap.add_argument("--auto-queue", action="store_true",
                     help="tap OK on the result screen and Battle on the main menu (official app only) between matches")
+    ap.add_argument("--cr-tag", default=None,
+                    help="player tag: pull the official battle log after each match (key: ~/.config/clashai/cr_api_key)")
     ap.add_argument("--gift-pick", choices=("naughty", "nice", "skip"), default="naughty",
                     help="Gift Tokens 'Naughty or Nice?' after a match (operator's choice 2026-12-21: naughty)")
     ap.add_argument("--no-barrel-watch", dest="barrel_watch", action="store_false",

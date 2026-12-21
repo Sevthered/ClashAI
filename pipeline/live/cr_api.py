@@ -88,5 +88,28 @@ def main(argv=None) -> int:
     return 0
 
 
+def pull_after_match(tag: str, out, delay_s: float = 15.0, tries: int = 4, every_s: float = 20.0) -> None:
+    """For the agent, in a thread after each match: wait for the battle to reach the log, merge it, and ``out.put`` a
+    dict {"event": "battlelog", ...} for the latest new battle (or {"event": "battlelog_error"}). Never raises."""
+    import time
+    time.sleep(delay_s)
+    for _ in range(tries):
+        try:
+            battles = battlelog(tag)
+            if merge(battles):
+                b = max(battles, key=lambda b: b["battleTime"])
+                me, op = b["team"][0], b["opponent"][0]
+                out.put({"event": "battlelog", "battleTime": b["battleTime"], "type": b["type"],
+                         "mode": b.get("gameMode", {}).get("name"), "crowns": [me["crowns"], op["crowns"]],
+                         "trophyChange": me.get("trophyChange"), "opponent": op.get("name"),
+                         "opp_cards": [c["name"] for c in op.get("cards", [])], "summary": summary(b)})
+                return
+        except BaseException as e:                      # get() exits on HTTP errors (403 when the IP changed)
+            out.put({"event": "battlelog_error", "error": str(e)[:200]})
+            return
+        time.sleep(every_s)
+    out.put({"event": "battlelog_error", "error": "no new battle in the log"})
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

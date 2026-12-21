@@ -15,7 +15,7 @@ from typing import Optional
 
 import numpy as np
 
-MODEL = Path(__file__).resolve().parents[2] / "models" / "flight" / "barrel_v3" / "model.pt"
+MODEL = Path(__file__).resolve().parents[2] / "models" / "flight" / "barrel_v4" / "model.pt"
 THR = 0.5
 KING_PX = np.array([359.0, 234.0])
 # my princess towers: (name, frame px centre, tile x) -- mi9se_720x1280 through the device warp (a Log behind the King
