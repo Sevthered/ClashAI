@@ -377,7 +377,8 @@ LOG_HALF_W, LOG_RANGE, LOG_BACK = 2.5, 11.0, 1.0
 # ground target in its path will be LOG_DELAY_S after the decision frame: its measured y + vy * LOG_DELAY_S, or for a unit
 # with no measured velocity (just appeared, still deploying) its catalog speed / 60 tiles/s toward me. Never shallower
 # than the model's spot, never past LOG_MAX_Y (short of my princess towers, y ~25.5).
-LOG_BEHIND, LOG_SLIP, LOG_DELAY_S, LOG_MAX_Y = 0.5, 3.0, 1.5, 23.5
+# Match 15 (183 s): solid at +1.75 s again -> 1.9 s (the slowest of the three measured: 1.24 / ~1.8 / ~1.75 s).
+LOG_BEHIND, LOG_SLIP, LOG_DELAY_S, LOG_MAX_Y = 0.5, 3.0, 1.9, 23.5
 
 
 def log_aim_y(units, tx: float, ty: float, flying: dict, speed: Optional[dict] = None) -> float:
