@@ -78,6 +78,30 @@ class Sample:
     t_sec: Optional[float] = None
 
 
+def log_for(frames_dir: Path) -> Optional[Path]:
+    """The decision log beside a frame folder: live ``data/live_frames/aNN`` -> ``data/live_logs/autoNN.jsonl``; TV
+    ``.../<id>/frames`` -> ``.../<id>/log.jsonl``."""
+    import re
+    d = Path(frames_dir)
+    if d.name == "frames":
+        return d.parent / "log.jsonl"
+    m = re.fullmatch(r"a(\d+)", d.name)
+    if m:
+        return d.parent.parent / "live_logs" / f"auto{m.group(1)}.jsonl"
+    return None
+
+
+def landing_windows(frames_dir: Path) -> list[tuple[float, float]]:
+    """(start, end) ms around EVERY landing (any kind) the folder's own log shows: frames there are never negatives,
+    even when a label file is stale or missing (review 2026-12-21: 13 a23 flights were negatives)."""
+    from pipeline.live.flight_label import landings
+    lp = log_for(frames_dir)
+    if lp is None or not lp.exists():
+        return []
+    rows = [json.loads(x) for x in lp.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return [(l.t_host * 1000 - WIN_BEFORE_S * 1000, l.t_host * 1000 + WIN_AFTER_S * 1000) for l in landings(rows)]
+
+
 def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Sequence[Path], kind: str = "barrel",
           pos_only: Sequence[Path] = ()):
     """-> (positives, negatives) Samples of landings of ``kind`` (one model per kind). Frame dirs in ``pos_only``
@@ -108,12 +132,16 @@ def build(label_files: Sequence[Path], frame_dirs: Sequence[Path], neg_dirs: Seq
         gap = NEG_GAP_S * 1000
         if str(Path(fd)) in pos_only:
             continue
+        windows += landing_windows(Path(fd))
         for f in frames:
             t = frame_ms(f)
             if not any(a - gap <= t <= b + gap for a, b in windows):
                 neg.append(Sample(f))
     for nd in neg_dirs:
-        neg += [Sample(f) for f in sorted(Path(nd).glob("f_*.jpg"))]
+        win = landing_windows(Path(nd))
+        gap = NEG_GAP_S * 1000
+        neg += [Sample(f) for f in sorted(Path(nd).glob("f_*.jpg"))
+                if not any(a - gap <= frame_ms(f) <= b + gap for a, b in win)]
     return pos, neg
 
 
@@ -225,7 +253,11 @@ def train(a) -> int:
         val_neg = random.Random(2).sample(val_neg, a.max_neg // 2)
     print(f"positives train {len(tr_pos)} (events {sorted({s.event for s in tr_pos})}) holdout {len(hold)} "
           f"(events {sorted({s.event for s in hold})}); negatives train {len(tr_neg)} val {len(val_neg)}", flush=True)
+    if not tr_pos or not tr_neg:
+        raise SystemExit(f"nothing to train on: {len(tr_pos)} positives, {len(tr_neg)} negatives after the holdout")
     paster = Paster(tr_pos, inp)
+    if a.kind == "barrel" and not paster.cuts:
+        raise SystemExit("no barrel cut-outs big enough to paste")
     dev = a.device
     model = make_model().to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
