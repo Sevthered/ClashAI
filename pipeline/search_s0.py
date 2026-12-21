@@ -442,6 +442,23 @@ def live_cfg(tau: float, grid: str, device: str = "cpu") -> dict:
             "T": 0.5, "record": False, "opp_elixir": "counter", "action_delay_ticks": 26, "extrapolate_ticks": 26}
 
 
+def learner_reader_cfg(args: dict, cfg: dict) -> dict:
+    """``cfg`` (the learner's live_cfg) with the reader-noise experiment's LEARNER-only keys
+    (research/2026-12-21-reader-noise): ``obs_noise`` (pipeline.live_noise spec, applied in Match.prepare after
+    live_view), ``learner_delay_ticks`` -> action_delay_ticks, ``learner_extrap_ticks`` -> extrapolate_ticks.
+    No such key in ``args``: ``cfg`` unchanged. A bad spec raises ValueError."""
+    out = dict(cfg)
+    if args.get("obs_noise"):
+        from pipeline.live_noise import parse_live_noise
+        parse_live_noise(args["obs_noise"])
+        out["obs_noise"] = str(args["obs_noise"])
+    if args.get("learner_delay_ticks") is not None:
+        out["action_delay_ticks"] = int(args["learner_delay_ticks"])
+    if args.get("learner_extrap_ticks") is not None:
+        out["extrapolate_ticks"] = int(args["learner_extrap_ticks"])
+    return out
+
+
 def forward(s):
     """(p, enc, heads, hand) for ONE prepared side under its own model -- run_selfplay_batch's per-group forward."""
     model = s.model
@@ -856,7 +873,7 @@ def _init_worker(args: dict) -> None:
     if args.get("opp_tau") is not None:                       # L74 W18 probe: the opponent's play / wait threshold
         opps = {i: (pol, {**oc, "tau": float(args["opp_tau"])}) for i, (pol, oc) in opps.items()}
     cap, fm = int(args["tail_cap"]), args.get("forms_mode", "base")
-    learner_cfg = live_cfg(args.get('tau_plain', TAU_PLAIN), gi['grid'], dev)
+    learner_cfg = learner_reader_cfg(args, live_cfg(args.get('tau_plain', TAU_PLAIN), gi['grid'], dev))
     if args.get('tap_loss'):
         learner_cfg['tap_loss'] = E.parse_tap_loss(args['tap_loss'])
     if args.get('tap_slow'):                                # L74 W18: the slow plays on OUR side only
@@ -1128,6 +1145,13 @@ def main(argv=None) -> int:
     ap.add_argument("--probe-xbow-start", default=None, choices=PROBE_ARMS,
                     help="W18 P-D payoff probe (SIM-only): live X-Bow starts, the opponent's first answer scripted per arm, "
                          "12 s matches; default off")
+    ap.add_argument("--obs-noise", default=None, metavar="SPEC",
+                    help="reader-noise experiment: the LEARNER's board through pipeline.live_noise (e.g. "
+                         "recall=0.6,junk=0.35,pos=0.45,team=0.15,hp; none = off)")
+    ap.add_argument("--learner-delay-ticks", type=int, default=None,
+                    help="the LEARNER's decision-to-landing delay in ticks (default live_cfg's 26)")
+    ap.add_argument("--learner-extrap-ticks", type=int, default=None,
+                    help="how far ahead the LEARNER's board is extrapolated, ticks (default live_cfg's 26)")
     ap.add_argument("--tap-slow", default=None, metavar="P:EXTRA",
                     help="L74 W18: OUR decided play lands EXTRA ticks late with probability P (e1_eval.parse_tap_slow: the "
                          "slow plays); default none")
@@ -1270,16 +1294,18 @@ def main(argv=None) -> int:
         wargs['spell_log'] = True
     if a.crown_log:
         wargs['crown_log'] = True
-    for k in ('opp_decide_every', 'opp_reaction_ticks', 'opp_tau', 'tap_loss', 'tap_slow', 'tap_hold', 'play_resume', 'probe_xbow_start'):   # L74 tempo; W18 opp_tau / tap_loss
+    for k in ('opp_decide_every', 'opp_reaction_ticks', 'opp_tau', 'tap_loss', 'tap_slow', 'tap_hold', 'play_resume', 'probe_xbow_start',
+              'obs_noise', 'learner_delay_ticks', 'learner_extrap_ticks'):   # L74 tempo; W18 opp_tau / tap_loss; reader noise
         if getattr(a, k) is not None:
             wargs[k] = getattr(a, k)
+    learner_reader_cfg(wargs, {})                            # a bad --obs-noise fails before any worker starts
     if a.tap_loss is not None:
         E.parse_tap_loss(a.tap_loss)                         # fail before any worker starts
     if a.tap_slow is not None:
         E.parse_tap_slow(a.tap_slow)
     if a.tap_hold is not None:
         E.parse_tap_hold(a.tap_hold)
-    (a.out / "run.json").write_text(json.dumps({**{k: v for k, v in vars(a).items() if (k not in ('tap_hold', 'play_resume') or v is not None) and (k != "census" or a.census != CENSUS) and (k != 'behaviour_telemetry' or v) and (k != 'tau_plain' or v is not None) and (k not in ('opp_policy', 'opp_T') or a.opp_policy != 'live') and (k not in ('learner_policy', 'learner_T', 'learner_sample_heads', 'learner_T_gate') or a.learner_policy != 'live') and (k != 'predict_drops' or v) and (k != 'own_effects' or v) and (k != 'ability_head_decode' or v != 'greedy') and (k not in ('pipeline_decisions', 'pipeline_tau_delta', 'gate_sample', 'record_plays', 'probe_xbow_focus', 'ability_stats', 'live_levels', 'habit_log', 'spell_log', 'crown_log', 'record_board') or v) and (k not in ('opp_decide_every', 'opp_reaction_ticks', 'opp_tower_troops', 'opp_tau', 'tap_loss', 'tap_slow', 'probe_xbow_start') or v is not None) and (decision_active or k not in decision_cfg)}, "out": str(a.out), "summarise": None,
+    (a.out / "run.json").write_text(json.dumps({**{k: v for k, v in vars(a).items() if (k not in ('tap_hold', 'play_resume') or v is not None) and (k != "census" or a.census != CENSUS) and (k != 'behaviour_telemetry' or v) and (k != 'tau_plain' or v is not None) and (k not in ('opp_policy', 'opp_T') or a.opp_policy != 'live') and (k not in ('learner_policy', 'learner_T', 'learner_sample_heads', 'learner_T_gate') or a.learner_policy != 'live') and (k != 'predict_drops' or v) and (k != 'own_effects' or v) and (k != 'ability_head_decode' or v != 'greedy') and (k not in ('pipeline_decisions', 'pipeline_tau_delta', 'gate_sample', 'record_plays', 'probe_xbow_focus', 'ability_stats', 'live_levels', 'habit_log', 'spell_log', 'crown_log', 'record_board') or v) and (k not in ('opp_decide_every', 'opp_reaction_ticks', 'opp_tower_troops', 'opp_tau', 'tap_loss', 'tap_slow', 'probe_xbow_start', 'obs_noise', 'learner_delay_ticks', 'learner_extrap_ticks') or v is not None) and (decision_active or k not in decision_cfg)}, "out": str(a.out), "summarise": None,
                                                 "gen_sha256": sha256(REPO / a.gen), "opp_gen_sha256": opp_sha,
                                                 "s1_sha256": sha256(REPO / a.s1) if "s1" in opps else None,
                                                 "tau_plain": TAU_PLAIN, "tau_opp": TAU_OPP, "crown_w": CROWN_W,

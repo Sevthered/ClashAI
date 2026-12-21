@@ -1093,6 +1093,10 @@ class Match:
         self.delay = max(0, self.delay - int(getattr(env, "engine_delay_ticks", 0)))
         self.n_unlanded = 0
         self.extrap = int(cfg.get("extrapolate_ticks") or 0)
+        self.live_noise = None                               # reader-noise experiment (search_s0 --obs-noise)
+        if cfg.get("obs_noise"):
+            from pipeline.live_noise import parse_live_noise
+            self.live_noise = parse_live_noise(cfg["obs_noise"])
         if self.extrap < 0:
             raise ValueError(f"cfg['extrapolate_ticks'] {self.extrap} < 0")
         if cfg.get("afford_ticks") is not None and int(cfg["afford_ticks"]) < 0:
@@ -1206,6 +1210,9 @@ class Match:
         bs = from_engine(sim_compact(self, raw), self.side, self.deck, engine_deck=self.engine_deck,
                          unmapped=self.unmapped, feature_version=self.feature_version)
         view = live_view(bs, self.rng_obs, self.deck, cfg["noise"]) if cfg["obs"] == "live" else bs
+        if self.live_noise is not None:                      # only a cfg with obs_noise (the learner's) has one
+            from pipeline.live_noise import apply_live_noise
+            view = apply_live_noise(view, self.rng_obs, self.live_noise)
         if self.feature_version >= 4:
             # No opponent truth or delivered command log reaches v3.1 inputs.
             from pipeline.public_observation import body_only_board
