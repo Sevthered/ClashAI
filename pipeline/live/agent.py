@@ -188,6 +188,7 @@ class LivePolicy:
         cards = game_data()["cards"]
         self.units_of = {c: set(cards[c].get("units") or []) for c in XBOW30_BAB}
         self.flying = {u: bool(v.get("flying")) for u, v in game_data()["units"].items()}
+        self.speed = {u: v.get("speed") for u, v in game_data()["units"].items()}
         self.log_guard = True
 
     def own_fix(self, reads) -> None:
@@ -209,6 +210,7 @@ class LivePolicy:
         moved, big = 0, 0.0
         prev = [p for p in self.prev_enemy if 0 < t - p[0] <= 1.5]
         for d, x, y in cur:
+            d.y0 = y
             cands = [p for p in prev if p[1] == d.bab and np.hypot(x - p[2], y - p[3]) <= VEL_MATCH_R]
             if not cands or self.lead_s <= 0:
                 continue
@@ -218,6 +220,7 @@ class LivePolicy:
             sp = float(np.hypot(vx, vy))
             if sp > MAX_SPEED:
                 vx, vy = vx * MAX_SPEED / sp, vy * MAX_SPEED / sp
+            d.vy = float(vy)
             nx, ny = x + vx * self.lead_s, y + vy * self.lead_s
             d.x, d.y = float(np.clip(nx / 18, 0, 1)), float(np.clip(ny / 32, 0, 1))
             moved += 1
@@ -355,7 +358,7 @@ class LivePolicy:
             if rule == "threat" and card0 == "fireball":
                 x, y = threat[0] / 18, threat[1] / 32            # the building itself, not the model's cell
             if card0 == "the_log" and self.log_guard:
-                y2 = log_aim_y(reads.units, x * 18, y * 32, self.flying) / 32
+                y2 = log_aim_y(reads.units, x * 18, y * 32, self.flying, self.speed) / 32
                 if y2 > y:
                     d["log_aim_from"] = round(y * 32, 2)
                     y = y2
@@ -368,17 +371,28 @@ class LivePolicy:
 # The Log rolls ~10 tiles from where it lands toward the enemy side, 3.9 tiles wide, and hits only ground units and
 # buildings. Matches 2-9: of 54 Logs, 2 went at air-only swarms (5 Minions) and 13 at lanes with no enemy read at all.
 LOG_HALF_W, LOG_RANGE, LOG_BACK = 2.5, 11.0, 1.0
-# Match 14 (10 s): the Log landed at y 17.5 while two Wall Breakers were already at ~18.5 (it rolls AWAY from me): put
-# it LOG_BEHIND tiles on my side of the deepest ground target in its path (positions already led), never shallower.
-LOG_BEHIND, LOG_SLIP = 0.5, 3.0     # only targets up to LOG_SLIP tiles behind the chosen spot pull the Log back
+# Match 14 (10 s and 76 s): two Wall Breakers walked under the Log. Frames: the Log shows as a translucent ghost from
+# +0.5 s after the decision frame and only goes solid and rolls (away from me) at +1.2 s / +1.8 s (server confirm); the
+# Breakers (2.2 tiles/s measured) were past it by then. So the Log goes LOG_BEHIND tiles on my side of where the deepest
+# ground target in its path will be LOG_DELAY_S after the decision frame: its measured y + vy * LOG_DELAY_S, or for a unit
+# with no measured velocity (just appeared, still deploying) its catalog speed / 60 tiles/s toward me. Never shallower
+# than the model's spot, never past LOG_MAX_Y (short of my princess towers, y ~25.5).
+LOG_BEHIND, LOG_SLIP, LOG_DELAY_S, LOG_MAX_Y = 0.5, 3.0, 1.5, 23.5
 
 
-def log_aim_y(units, tx: float, ty: float, flying: dict) -> float:
-    """Tiles from the top to land the Log at: ``ty``, or deeper so the deepest enemy ground unit in its path
-    (|x - tx| <= LOG_HALF_W, from ``ty`` - LOG_RANGE down) is LOG_BEHIND tiles in front of it."""
-    ys = [u.y * 32 for u in units if u.side == 1 and not flying.get(u.bab, False) and abs(u.x * 18 - tx) <= LOG_HALF_W
-          and ty - LOG_RANGE <= u.y * 32 <= ty + LOG_SLIP]
-    return float(min(31.5, max([ty] + [y + LOG_BEHIND for y in ys])))
+def log_aim_y(units, tx: float, ty: float, flying: dict, speed: Optional[dict] = None) -> float:
+    """Tiles from the top to land the Log at (see LOG_DELAY_S). Targets: enemy ground units with |x - tx| <=
+    LOG_HALF_W read from ``ty`` - LOG_RANGE to ``ty`` + LOG_SLIP. ``speed``: unit name -> catalog speed."""
+    speed = speed or {}
+    out = ty
+    for u in units:
+        y = u.y0 if u.y0 is not None else u.y * 32
+        if u.side != 1 or flying.get(u.bab, False) or abs(u.x * 18 - tx) > LOG_HALF_W or \
+                not ty - LOG_RANGE <= y <= ty + LOG_SLIP:
+            continue
+        v = u.vy if u.vy is not None and 0.0 <= u.vy <= MAX_SPEED else (speed.get(u.bab) or 0) / 60.0
+        out = max(out, y + v * LOG_DELAY_S + LOG_BEHIND)
+    return float(min(max(ty, LOG_MAX_Y), out))
 
 
 def log_has_target(units, tx: float, ty: float, flying: dict) -> bool:

@@ -131,6 +131,8 @@ class Detection:
     bab: str
     held: bool = False                        # not read this time: carried from an earlier read (LivePolicy.coast)
     hits: int = 1                             # reads running this detection was seen on (LivePolicy.coast)
+    y0: Optional[float] = None                # measured y (tiles from the top) before LivePolicy.lead moved it
+    vy: Optional[float] = None                # measured y velocity (tiles/s, + = toward me); None = not measured
 
 
 @dataclass
