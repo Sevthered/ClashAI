@@ -448,8 +448,13 @@ class LivePolicy:
             for c in (G.WIN_ANSWERS_AIR if wth.air else G.WIN_ANSWERS_GROUND):
                 wans[self.slot_of_bab[c]] = True
         my_tesla = any(u.side == 0 and u.bab == "tesla" and u.y * 32 >= G.MY_HALF_Y for u in reads.units)
-        barrel_slot = next((self.slot_of_bab[c] for c in ("the_log", "electro_spirit")
-                            if barrel is not None and allowed[self.slot_of_bab[c]]), None)
+        barrel_slot = None
+        if barrel is not None:                           # the Log waits for its cast time (barrel.LOG_AFTER_LAUNCH_S)
+            log_s, es_s = self.slot_of_bab["the_log"], self.slot_of_bab["electro_spirit"]
+            if allowed[log_s]:
+                barrel_slot = log_s if t_now >= getattr(barrel, "cast_at", 0.0) else None
+            elif allowed[es_s]:
+                barrel_slot = es_s
         if self.threat_guard and threat is not None and self.siege.should_force(t_now) and (allowed & answer).any():
             d = self.E.live_decide(self.policy, enc, heads, p, allowed & answer, tau=self.tau, stalled=True,
                                    device=self.device)
@@ -615,6 +620,21 @@ def _jsonable(r) -> dict:
     return out
 
 
+def barrel_threat(bw, opp, t: float, image, units):
+    """A Goblin / Skeleton Barrel to answer, or None. Not looked for once the opponent's 8 cards are known and the
+    barrel is not one of them (auto24/25: 11 of 13 barrel Logs were false alarms, 9 of them against a complete deck
+    without a Goblin Barrel)."""
+    if bw is None:
+        return None
+    cyc = opp.cycle.state()
+    may = lambda card: not cyc.get("complete") or card in (cyc.get("deck") or [])
+    from .barrel import PAIR_MIN_SCORE, THR
+    if hasattr(bw, "min_pair"):                  # strict until their Goblin Barrel is seen, then sensitive
+        bw.min_pair = THR if "goblin_barrel" in (cyc.get("deck") or []) else PAIR_MIN_SCORE
+    return ((bw.update(t, image) if may("goblin_barrel") else None)
+            or (bw.skeleton_barrel(t, units) if may("skeleton_barrel") else None))
+
+
 def run_offline(a) -> int:
     from PIL import Image
     from .perception import Perception
@@ -650,7 +670,7 @@ def run_offline(a) -> int:
             standing = tuple(alive)
             pol.own_fix(r)
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
-            bt = (bw.update(r.t_sec, img) or bw.skeleton_barrel(r.t_sec, r.units)) if bw is not None else None
+            bt = barrel_threat(bw, opp, r.t_sec, img, r.units)
             pol.lead(r)
             pol.coast(r, hold=a.coast)
             d = pol.decide(r, frac, alive, oe, barrel=bt)
@@ -802,7 +822,7 @@ def run_live(a) -> int:
                 pol.own_fix(r)
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
                 sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
-                bt = (bw.update(r.t_sec, fr.image) or bw.skeleton_barrel(r.t_sec, r.units)) if bw is not None else None
+                bt = barrel_threat(bw, opp, r.t_sec, fr.image, r.units)
                 led = pol.lead(r)                                   # after the counter / spells: they track measured
                 n_held = pol.coast(r, hold=a.coast)
                 d = pol.decide(r, frac, alive, oe, barrel=bt)

@@ -33,6 +33,19 @@ STATIC_R, STATIC_S, STATIC_N = 25.0, 3.0, 2
 # goes live as they fall.
 SKEL_Y0, SKEL_Y1, SKEL_LANE_DX = 20.5, 23.5, 3.5
 LOG_Y, SPIRIT_Y = 28.5, 23.5            # tiles from the top: behind the princess tower / in front of it
+# Timing (2026-12-21, auto18-23 labels + 13 live barrel Logs of auto24/25): from the first sighting NEAR THE KING (frame
+# y <= LAUNCH_Y_MAX) to the first goblin read is 3.09 s (p10 2.93, p90 3.18, 31 flights), so ~2.84 s to touchdown;
+# a Log tapped at t crosses the tower's back edge at ~t + 2.3 s. Confirmation alone fires 1.2-4.2 s before landing,
+# and auto25 m7 t158 cast at confirmation, ~0.4 s before the throw: the Log rolled past the tower before the third
+# goblin landed. So the Log is cast LOG_AFTER_LAUNCH_S after the launch sighting (late is safer: goblins stay at the
+# tower; early ones land behind the Log). A confirmed barrel stays pending PENDING_S for that.
+LAUNCH_Y_MAX, LOG_AFTER_LAUNCH_S, PENDING_S = 240.0, 0.4, 2.0
+# Both detections of a confirming pair score at least PAIR_MIN_SCORE (2 Hz replays: true flights a18-a23, which
+# barrel_v4 trained on, min pair score p10 0.66 / median 0.81; the 9 live false alarms of auto24/25 0.51-0.72, 8 of
+# them under 0.65; 0.65 keeps 46/51 true and 1/9 false). The weaker peaks still feed the static and launch tests.
+# ... but that also missed the one real auto25 barrel (scored 0.5-0.67 mid-flight): the agent sets min_pair to THR
+# once the opponent's Goblin Barrel has been seen (agent.barrel_threat), PAIR_MIN_SCORE before.
+PAIR_MIN_SCORE = 0.65
 DONE_S = 4.0                             # one answer per barrel; a new barrel needs this long after
 
 
@@ -41,6 +54,7 @@ class BarrelThreat:
     tower: str
     x: float                             # tiles: the target tower's x
     t_seen: float
+    cast_at: float = 0.0                 # earliest time to cast the Log (launch sighting + LOG_AFTER_LAUNCH_S)
 
 
 @dataclass
@@ -49,10 +63,12 @@ class BarrelWatch:
     dets: list = field(default_factory=list)      # (t, frame px np.array, score)
     seen: list = field(default_factory=list)      # (t, frame px) of every detection, for the static test
     answered_t: Optional[float] = None
+    pending: Optional[BarrelThreat] = None        # confirmed, not answered yet
+    min_pair: float = PAIR_MIN_SCORE              # both detections of a confirming pair score at least this
     _model: object = None
 
     def reset(self) -> None:
-        self.dets, self.seen, self.answered_t = [], [], None
+        self.dets, self.seen, self.answered_t, self.pending = [], [], None, None
 
     def _detect(self, frame: np.ndarray) -> list:
         import torch
@@ -81,19 +97,24 @@ class BarrelWatch:
                      and not any(np.linalg.norm(d[1] - q) <= STATIC_R for q in static)]   # its first sightings too
         best = None
         for p, s in found:
-            if p[1] < MIN_Y:
+            if p[1] < MIN_Y or s < self.min_pair:
                 continue
-            for t0, q, _ in self.dets:
+            for t0, q, s0 in self.dets:
                 dy, dx = p[1] - q[1], abs(p[0] - q[0])
-                if t0 >= t or dy < MIN_DROP_PX or dx > MAX_DX_PER_DY * dy + 40:
+                if t0 >= t or s0 < self.min_pair or dy < MIN_DROP_PX or dx > MAX_DX_PER_DY * dy + 40:
                     continue
                 name, _, tx = MY_TOWERS[0] if p[0] < KING_PX[0] else MY_TOWERS[1]
-                best = BarrelThreat(name, tx, t)
+                launch = [t1 for t1, q1, _ in self.dets if q1[1] <= LAUNCH_Y_MAX and t1 <= t0]
+                best = BarrelThreat(name, tx, t, (max(launch) + LOG_AFTER_LAUNCH_S) if launch else t)
         for p, s in found:
             self.dets.append((t, p, s))
-        if best is None or (self.answered_t is not None and t - self.answered_t < DONE_S):
+        if self.answered_t is not None and t - self.answered_t < DONE_S:
             return None
-        return best
+        if best is not None and (self.pending is None or t - self.pending.t_seen > PENDING_S):
+            self.pending = best                      # the first confirmation keeps its launch time
+        if self.pending is not None and t - self.pending.t_seen > PENDING_S:
+            self.pending = None
+        return self.pending
 
     def skeleton_barrel(self, t: float, units) -> Optional[BarrelThreat]:
         """A Skeleton Barrel (real read) SKEL_Y0..SKEL_Y1 tiles from the top within SKEL_LANE_DX of a princess lane."""
@@ -112,7 +133,7 @@ class BarrelWatch:
 
     def answered(self, t: float) -> None:
         self.answered_t = t
-        self.dets = []
+        self.dets, self.pending = [], None
 
 
 def answer_spot(card: str, th: BarrelThreat) -> tuple[float, float]:
