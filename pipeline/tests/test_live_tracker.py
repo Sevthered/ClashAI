@@ -174,9 +174,55 @@ def test_a_princess_unread_after_a_fast_fall_is_rubble():
     tt = TowerTracker()
     tt.update([None, 2534, 2534, None, 3052, 3052], 0.0)
     tt.update([None, 2534, 1775, None, 3052, 3052], 0.5)
-    for k in range(2, 12):
+    for k in range(2, 36):
         frac, alive = tt.update([None, 2534, None, None, 3052, 3052], k * 0.5)
+        if k * 0.5 < 15.0:
+            assert alive[2]
     assert frac[2] == 0.0 and not alive[2]
+
+
+def test_a_full_princess_unread_for_a_long_stretch_stands():
+    """auto23: a full enemy princess (2786) went unread for 9.6 s and 9.9 s while standing."""
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 2534, 2534, None, 2786, 2786], 0.0)
+    for k in range(1, 30):
+        frac, alive = tt.update([None, 2534, 2534, None, None, 2786], k * 0.5)
+    assert alive[4] and frac[4] == 1.0
+
+
+def test_one_high_misread_does_not_become_the_side_max():
+    """Review 2026-12-21: a first read of 5052 (true 3052) spread to both princesses and never came down."""
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 2534, 2534, None, 5052, 3052], 0.0)
+    for k in range(1, 6):
+        frac, _ = tt.update([None, 2534, 2534, None, 3052, 3052], k * 0.5)
+    assert abs(frac[4] - 1.0) < 1e-6 and abs(frac[5] - 1.0) < 1e-6
+
+
+def test_a_slightly_high_misread_held_does_not_raise_the_max():
+    """auto24: 3092 for 3052 held a second and became the max."""
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 2534, 2534, None, 3052, 3052], 0.0)
+    tt.update([None, 2534, 2534, None, 3052, 3052], 0.5)
+    for k in range(2, 8):
+        tt.update([None, 2534, 2534, None, 3092, 3052], k * 0.5)
+    frac, _ = tt.update([None, 2534, 2534, None, 1526, 3052], 4.5)
+    frac, _ = tt.update([None, 2534, 2534, None, 1526, 3052], 5.0)
+    assert abs(frac[4] - 0.5) < 1e-6
+
+
+def test_a_first_read_dropped_digit_against_the_sibling_is_refused():
+    """Review 2026-12-21: with the sibling's max known, a first read 352 (3052) was taken as 11.5% and then rubble."""
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 2534, 2534, None, None, 3052], 0.0)
+    tt.update([None, 2534, 2534, None, None, 3052], 0.5)
+    for k in range(2, 10):
+        frac, alive = tt.update([None, 2534, 2534, None, 352, 3052], k * 0.5)
+    assert alive[4] and frac[4] is None or frac[4] == 1.0
 
 
 def test_dropped_leading_digit_with_a_zero():

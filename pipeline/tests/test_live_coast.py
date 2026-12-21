@@ -88,3 +88,15 @@ def test_a_track_survives_the_gap_after_a_play():
     assert pol.coast(r) == 1
     r = _reads(15.0, [])                                           # a second miss: dropped
     assert pol.coast(r) == 0
+
+
+def test_a_held_unit_walks_on_along_its_velocity():
+    """Review 2026-12-21: a held unit kept its position from the last read; after a 2 s gap a Hog sat ~4 tiles back."""
+    pol = _pol()
+    pol.coast(_reads(10.0, [_det("hog_rider", 3.5, 14.0)]))
+    d = _det("hog_rider", 3.5, 15.0)
+    d.vx, d.vy = 0.0, 2.0
+    pol.coast(_reads(10.5, [d]))
+    r = _reads(12.5, [])
+    assert pol.coast(r) == 1
+    assert abs(r.units[0].y * 32 - 19.0) < 1e-6            # 15 + 2 tiles/s x 2 s

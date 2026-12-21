@@ -132,10 +132,15 @@ class TowerTracker:
     BIG_DROP, BIG_DROP_AGREE = 1000.0, 0.03
     MAX_HP = 7500.0                       # a read above this is a misread (match 6 read 23534); king ~7032 at level 15
 
-    # A standing princess always shows its HP: one read before and then unread for RUBBLE_LONG_S is rubble whatever
-    # its last value (auto23 matches 3 and 7: my princess fell from 1775 / 1456 in one burst and was fed as alive at
-    # ~70% for two minutes). A later reading still undoes the call (recover_s).
-    RUBBLE_LONG_S = 4.0
+    # A damaged princess (below RUBBLE_LONG_FRAC) unread for RUBBLE_LONG_S is rubble (auto23 matches 3 and 7: my
+    # princess fell from 1775 / 1456 in one burst and was fed as alive at ~70% for two minutes). Standing princesses
+    # do go unread for a while (auto23/24 logs, old reader: full ones up to 12.4 s, one at 70% for 11 s, one at 55%
+    # for 5.5 s) and the true falls stayed unread for 120 s, hence 15 s. A later reading still undoes the call.
+    RUBBLE_LONG_S, RUBBLE_LONG_FRAC = 15.0, 0.75
+    # A max is trusted once two reads running agree on it (CONFIRM_TOL): one misread (5052 for 3052) must not become
+    # the side's max for the rest of the match; a held higher read raises the max only by more than RAISE_MIN
+    # (auto24: a 3092 misread for 3052 held a second and became both princesses' max).
+    CONFIRM_TOL, RAISE_MIN = 0.01, 0.05
 
     def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0,
                  my_king_max: Optional[float] = None):
@@ -143,6 +148,8 @@ class TowerTracker:
         self.max = [None] * 6
         self.cur: list[Optional[float]] = [None] * 6
         self.unread_since: list[Optional[float]] = [None] * 6
+        self.cand: list[Optional[tuple[float, int]]] = [None] * 6   # (value, reads running agreeing on it)
+        self.conf_max: list[Optional[float]] = [None] * 6           # largest value two reads running agreed on
         self.higher_since: list[Optional[float]] = [None] * 6
         self.rubble_s, self.rubble_frac, self.recover_s = rubble_s, rubble_frac, recover_s
         self.my_king_max = my_king_max          # my own King's full HP when known (my princesses are another level)
@@ -162,9 +169,11 @@ class TowerTracker:
             raw = v                                          # digits were read: the tower stands, even if v is refused
             if v is not None and v > self.MAX_HP:
                 v = None
-            if v is not None and i in (0, 3) and self.max[i] is not None and self.cur[i] is None \
-                    and self.dropped_digit(v, self.max[i]):
-                v = None                                     # a king's first read 484 against its derived max 4824
+            ref_max = self.max[i]
+            if ref_max is None and i not in (0, 3):          # a princess's first read: its sibling's trusted max
+                ref_max = self.conf_max[i - 1 if i in (2, 5) else i + 1]
+            if v is not None and ref_max is not None and self.cur[i] is None and self.dropped_digit(v, ref_max):
+                v = None                                     # a first read 484 against 4824, 352 against 3052
             if v is not None and any(self.dropped_digit(v, ref) for ref in (self.cur[i], self.pending_low[i])):
                 v = None                                     # 2726 -> 276; a real fall never drops a whole digit place
             if v is not None:
@@ -187,20 +196,28 @@ class TowerTracker:
                     self.pending_low[i] = None
                     self.higher_since[i] = now
                 elif now - self.higher_since[i] >= self.recover_s:
-                    self.cur[i] = float(v)
-                    self.max[i] = max(self.max[i], float(v))     # a first read below the real max (damage, misread)
+                    if v > self.max[i] * (1.0 + self.RAISE_MIN):   # a first read below the real max (damage, misread)
+                        self.max[i] = float(v)
+                    self.cur[i] = min(float(v), self.max[i])
                     self.higher_since[i] = None
                 self.unread_since[i] = None
+                if self.cur[i] is not None and abs(self.cur[i] - v) <= self.CONFIRM_TOL * v:   # a value TAKEN
+                    c = self.cand[i]
+                    self.cand[i] = ((c[0], c[1] + 1) if c and abs(v - c[0]) <= self.CONFIRM_TOL * c[0]
+                                    else (float(v), 1))
+                    if self.cand[i][1] >= 2:
+                        self.conf_max[i] = max(self.conf_max[i] or 0.0, self.cand[i][0])
             elif raw is not None:                            # a refused misread (2184 read as 284) is not rubble
                 self.unread_since[i] = None
             elif self.unread_since[i] is None:
                 self.unread_since[i] = now
         for side in (0, 3):
+            # princesses of a side are one level: each takes the side's largest TRUSTED max (else its own first read)
+            conf = [self.conf_max[j] for j in (side + 1, side + 2) if self.conf_max[j] is not None]
+            for j in (side + 1, side + 2):
+                if self.max[j] is not None and conf:
+                    self.max[j] = max(conf)
             pm = [self.max[j] for j in (side + 1, side + 2) if self.max[j] is not None]
-            if pm:                                            # princesses of a side are one level: share the max
-                for j in (side + 1, side + 2):
-                    if self.max[j] is not None:
-                        self.max[j] = max(pm)
             if self.cur[side] is None:                        # a king not read yet: max from its princesses
                 self.max[side] = ((self.my_king_max if side == 0 and self.my_king_max else None)
                                   or (max(pm) if pm else PRINCESS_FULL_FALLBACK) * KING_PER_PRINCESS)
@@ -211,7 +228,8 @@ class TowerTracker:
             low = f if self.pending_low[i] is None else min(f if f is not None else 1.0, self.pending_low[i] / m)
             unread = None if self.unread_since[i] is None else now - self.unread_since[i]
             gone = (i not in (0, 3) and unread is not None and low is not None
-                    and ((low < self.rubble_frac and unread >= self.rubble_s) or unread >= self.RUBBLE_LONG_S))
+                    and ((low < self.rubble_frac and unread >= self.rubble_s)
+                         or (low < self.RUBBLE_LONG_FRAC and unread >= self.RUBBLE_LONG_S)))
             if gone:
                 f, self.cur[i] = 0.0, 0.0
             frac.append(1.0 if (f is None and i in (0, 3)) else f)
@@ -256,6 +274,19 @@ class LivePolicy:
         self.speed = {u: v.get("speed") for u, v in game_data()["units"].items()}
         self.log_guard = True
 
+    def new_match(self) -> None:
+        """Forget everything one match taught (live and offline loops call this at a match start)."""
+        self.done, self.prev_hand, self.prev_enemy, self.last_elixir = [], None, [], None
+        self.tracks, self.hand_mem, self.next_mem, self._pending = [], None, None, []
+        self.siege.reset()
+        self.wincon.reset()
+
+    def _forget_slot(self, pos: int) -> None:
+        """A play from hand position ``pos`` took: that slot gets the next card, which leaves the next slot."""
+        if getattr(self, "hand_mem", None):
+            self.hand_mem[pos] = None
+        self.next_mem = None
+
     def confirm(self) -> None:
         """The last decision's tap was confirmed (or a dry / offline run): only now does a guard count it as answered
         (review 2026-12-21: an unconfirmed or blocked tap used up a forced siege answer and muted the wincon guard)."""
@@ -293,7 +324,7 @@ class LivePolicy:
             sp = float(np.hypot(vx, vy))
             if sp > MAX_SPEED:
                 vx, vy = vx * MAX_SPEED / sp, vy * MAX_SPEED / sp
-            d.vy = float(vy)
+            d.vx, d.vy = float(vx), float(vy)
             nx, ny = x + vx * self.lead_s, y + vy * self.lead_s
             d.x, d.y = float(np.clip(nx / 18, 0, 1)), float(np.clip(ny / 32, 0, 1))
             moved += 1
@@ -323,7 +354,14 @@ class LivePolicy:
         held = [(t0, p) for t0, p in recent                 # never held twice: one missed read only
                 if hold and not p.held and p.hits >= COAST_HITS and not any(near(d, p) for d in cur)]
         self.tracks = [(t, replace(d, held=False)) for d in cur] + [(t0, replace(p, held=True)) for t0, p in held]
-        reads.units.extend(replace(p, held=True) for _, p in held)
+
+        def moved(t0, p):                                # a held unit walks on along its measured velocity
+            if p.vx is None or p.vy is None:              # (review 2026-12-21: after a 2 s gap it sat ~4 tiles back)
+                return replace(p, held=True)
+            dt = t - t0
+            return replace(p, held=True, x=float(np.clip(p.x + p.vx * dt / 18, 0, 1)),
+                           y=float(np.clip(p.y + p.vy * dt / 32, 0, 1)))
+        reads.units.extend(moved(t0, p) for t0, p in held)
         return len(held)
 
     def board(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR):
@@ -476,13 +514,13 @@ class LivePolicy:
                     d["log_aim_from"] = round(y * 32, 2)
                     y = y2
             x, y = snap_tap(card0, x, y)
-            if threat is not None and answer[d["slot"]] and (
-                    card0 == "fireball" or np.hypot(x * 18 - threat[0], y * 32 - (G.MY_HALF_Y + 0.5)) <= G.ANSWER_R):
+            if threat is not None and answer[d["slot"]] and (      # + 1 tile: snap_tap moves a tap up to ~0.7 tile
+                    card0 == "fireball" or np.hypot(x * 18 - threat[0], y * 32 - (G.MY_HALF_Y + 0.5)) <= G.ANSWER_R + 1):
                 # an answer card in the siege lane (review 2026-12-21: a Knight played anywhere used up a forced answer)
                 self._pending.append(lambda sg=self.siege, t=t_now: sg.answered(t))
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
             d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
-            self.hand_mem[d["hand_pos"]] = None          # that slot gets a new card: no memory of the played one
+            self._pending.append(lambda pos=d["hand_pos"]: self._forget_slot(pos))
         return d
 
 
@@ -589,7 +627,7 @@ def run_offline(a) -> int:
     bw = BarrelWatch() if a.barrel_watch else None
     # record.py frames (frame_<i>_<ms>.png) or --save-frames JPEGs (f_<monotonic ms>.jpg)
     files = sorted(Path(a.frames).glob("frame_*.png")) or sorted(Path(a.frames).glob("f_*.jpg"))
-    plays, standing = 0, (True,) * 6
+    plays, standing, last_raw = 0, (True,) * 6, None
     with open(a.log, "w", encoding="utf-8") as log:
         for f in files[:: a.every]:
             now = int(f.stem.split("_")[-1]) / 1000.0
@@ -597,6 +635,16 @@ def run_offline(a) -> int:
             r = perc.read(img, standing=standing)
             if not r.in_battle:
                 continue
+            if last_raw is not None and r.t_sec < last_raw - 30:   # a new match in the same folder: fresh state
+                pol.new_match()
+                towers, standing = TowerTracker(my_king_max=MY_KING_FULL), (True,) * 6
+                clock.reset()
+                opp.reset()
+                perc.reset_towers()
+                if bw is not None:
+                    bw.reset()
+                r = perc.read(img, standing=standing)
+            last_raw = r.t_sec
             r.t_sec = clock(r.t_sec, now)
             frac, alive = towers.update(r.tower_hp, now)
             standing = tuple(alive)
@@ -732,13 +780,9 @@ def run_live(a) -> int:
                 if not in_match:
                     gift_tapped = False
                     in_match, towers = True, TowerTracker(my_king_max=MY_KING_FULL)
-                    pol.done, pol.prev_hand, pol.prev_enemy, pol.last_elixir = [], None, [], None
-                    pol.hand_mem, pol.next_mem = None, None
-                    pol.tracks = []
-                    pol.siege.reset()
+                    pol.new_match()
                     if bw is not None:
                         bw.reset()
-                    pol.wincon.reset()
                     opp.reset()
                     spells.reset()
                     clock.reset()
@@ -781,7 +825,7 @@ def run_live(a) -> int:
                         if f2 is None or f2.index == fr.index:
                             continue
                         h2, _, _ = perc.read_cards(to_ref(f2.image))
-                        if h2[pos] != d["card"]:
+                        if h2[pos] is not None and h2[pos] != d["card"]:   # an unread slot is not a played card
                             ok = True
                             break
                     rec["accepted"] = ok
