@@ -79,9 +79,27 @@ def payloads(data_dir: Path = DATA) -> Iterator[dict[str, Any]]:
                 yield json.loads(text)
 
 
+# Replay card keys RoyaleImitate 0.2.18's ``replay_cards.json`` lacks, though RoyaleSim 0.1.73's catalogue holds the
+# card (research D9, 2026-12-21: these four made 16.4% of 10k IL_Replay matches "card not in the catalogue"). The
+# engine names are the ones pipeline.vocab already maps (MergeMaiden -> spirit_empress, DarkMagic -> void, ...).
+# Engine costs as loaded: MinionGiant 4, MergeMaiden 6, DarkMagic 5, GiantBuffer 4 (Void's live cost unconfirmed).
+EXTRA_CARD_NAMES = {"minion-giant": "MinionGiant", "spirit-empress": "MergeMaiden", "void": "DarkMagic",
+                    "rune-giant": "GiantBuffer"}
+
+
+def extend_card_names() -> dict[str, str]:
+    """RoyaleImitate's replay-key -> engine-name map with ``EXTRA_CARD_NAMES`` added (idempotent; existing entries
+    win). ``match_plan`` reads the same dict object, so this covers it too."""
+    from royaleimitate.replays import CARD_NAMES  # noqa: PLC0415
+    for k, v in EXTRA_CARD_NAMES.items():
+        CARD_NAMES.setdefault(k, v)
+    return CARD_NAMES
+
+
 def side_facts(payload: dict) -> dict[int, dict[str, Any]]:
     """Per side (0 = team, 1 = opponent): engine-name -> card level, tower card + level, real crowns, real final tower HP."""
-    from royaleimitate.replays import CARD_NAMES, base_key  # noqa: PLC0415
+    from royaleimitate.replays import base_key  # noqa: PLC0415
+    CARD_NAMES = extend_card_names()
     out = {}
     for side, key in ((0, "team"), (1, "opponent")):
         block = payload["battle"][key]
@@ -266,6 +284,7 @@ def _work(job: tuple[int, dict, Optional[str], str]) -> tuple[str, Optional[dict
     """One match in a worker: (reason or "ok", agreement)."""
     index, payload, deck_name, out = job
     from royaleimitate.replays import match_plan  # noqa: PLC0415
+    extend_card_names()
     env = _work.env if hasattr(_work, "env") else None
     if env is None:
         env = _work.env = _make_env()

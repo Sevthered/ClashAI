@@ -214,3 +214,16 @@ def test_gen_dataset_skips_replays_with_cards_outside_a_fixed_vocab(record, tmp_
     import pytest as _pt
     with _pt.raises(SystemExit):                                  # no rows left: the builder refuses
         G.build([tmp_path], tmp_path / "x.npz", grid="floor", workers=1, log=None, vocab_from=vocab_file)
+
+
+def test_the_four_cards_missing_from_royaleimitates_map_now_replay(env):
+    catalogue = frozenset(c.name for c in env.core.cards())
+    R.extend_card_names()
+    deck = ["minion-giant", "spirit-empress", "void", "rune-giant", "knight", "skeletons", "fireball", "the-log"]
+    payload = _payload([_event(0, 120, "team", "skeletons", 9000, 8000)])
+    payload["battle"]["team"]["players"][0]["deck"] = [{"card_key": c, "level": 11} for c in deck]
+    plan = match_plan(payload, catalogue)
+    assert not isinstance(plan, str), plan
+    rec = R.resim(env, plan, R.side_facts(payload))
+    assert not isinstance(rec, str), rec
+    assert {"MinionGiant", "MergeMaiden", "DarkMagic", "GiantBuffer"} <= {n.split("@")[0] for n in rec["final_decks"]["0"]}
