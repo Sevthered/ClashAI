@@ -260,6 +260,8 @@ def train(a) -> int:
         raise SystemExit("no barrel cut-outs big enough to paste")
     dev = a.device
     model = make_model().to(dev)
+    if a.load:                                           # score saved weights on this split (use --steps 0)
+        model.load_state_dict(torch.load(a.load, map_location=dev))
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
 
     def batch():
@@ -338,6 +340,7 @@ def main(argv=None) -> int:
     t.add_argument("--bs", type=int, default=32)
     t.add_argument("--lr", type=float, default=2e-3)
     t.add_argument("--device", default="mps")
+    t.add_argument("--load", type=Path, default=None, help="start from these weights; with --steps 0, evaluate only")
     a = ap.parse_args(argv)
     return train(a)
 

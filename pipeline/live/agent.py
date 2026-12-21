@@ -1,7 +1,7 @@
 """The live player: phone frames -> screen reads -> the generalist policy -> taps.
 
-    python -m pipeline.live.agent --ckpt models/gen_sweep_d256x4_s0.pt --dry-run        # decide, never tap
-    python -m pipeline.live.agent --ckpt models/gen_sweep_d256x4_s0.pt                  # play
+    python -m pipeline.live.agent --dry-run        # decide, never tap (default --ckpt / --tau: the live policy)
+    python -m pipeline.live.agent                  # play
     python -m pipeline.live.agent --ckpt ... --frames DIR                               # offline, on record.py frames
 
 The operator starts each match; this never navigates menus. While the timer reads (``Perception``: a battle),
@@ -723,8 +723,9 @@ def run_live(a) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--ckpt", type=Path, required=True)
-    ap.add_argument("--tau", type=float, default=0.35, help="gate threshold (search_s0's plain arm: 0.35)")
+    ap.add_argument("--ckpt", type=Path, default=Path("models/gen_ft_gen_d256x6_e12_s0_s0.pt"),
+                    help="live policy: X-Bow 3.0 fine-tune of the d256x6 generalist (sim panel 2026-12-21: 75%% at tau 0.5 vs 62.5%% for d256x4 at 0.65, 200 paired seeds)")
+    ap.add_argument("--tau", type=float, default=0.5, help="gate threshold; 0.5 was the best of 0.35/0.5/0.65 for the default --ckpt in the sim panel")
     ap.add_argument("--decide-every", type=float, default=0.5)
     ap.add_argument("--confirm-s", type=float, default=1.2)
     ap.add_argument("--end-after-s", type=float, default=8.0)
