@@ -1,0 +1,47 @@
+{
+ "device": "Mi 9 SE 1080x2340",
+ "source": "Training Camp frames 2026-12-20, checker-parity fit + 6 tower footprints",
+ "px_per_tile": [
+  57.3,
+  46.35
+ ],
+ "board_origin_px": [
+  24.0,
+  262.8
+ ],
+ "my_towers": [
+  [
+   0.2079,
+   0.6174
+  ],
+  [
+   0.7915,
+   0.6174
+  ],
+  [
+   0.4997,
+   0.6867
+  ]
+ ],
+ "enemy_towers": [
+  [
+   0.2079,
+   0.2411
+  ],
+  [
+   0.7915,
+   0.2411
+  ],
+  [
+   0.4997,
+   0.1717
+  ]
+ ],
+ "board_edges": {
+  "top": 0.1123,
+  "river": 0.4292,
+  "bottom": 0.7462,
+  "left": 0.0222,
+  "right": 0.9772
+ }
+}

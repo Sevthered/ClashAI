@@ -1,0 +1,204 @@
+{
+ "battles": 156160,
+ "sides": 312320,
+ "exact": {
+  "icebow": 903,
+  "hogeq": 114
+ },
+ "icebow_overlap": {
+  "0": 149959,
+  "1": 72261,
+  "2": 48255,
+  "3": 29430,
+  "4": 6150,
+  "5": 4444,
+  "6": 754,
+  "7": 164,
+  "8": 903
+ },
+ "hogeq_overlap": {
+  "0": 193422,
+  "1": 63302,
+  "2": 22697,
+  "3": 13741,
+  "4": 11727,
+  "5": 3387,
+  "6": 3169,
+  "7": 761,
+  "8": 114
+ },
+ "xbow_sides": 6690,
+ "top_xbow_decks": [
+  [
+   [
+    "archers",
+    "electro-spirit",
+    "fireball",
+    "knight",
+    "skeletons",
+    "tesla",
+    "the-log",
+    "x-bow"
+   ],
+   2791
+  ],
+  [
+   [
+    "ice-wizard",
+    "knight",
+    "rocket",
+    "skeletons",
+    "tesla",
+    "the-log",
+    "tornado",
+    "x-bow"
+   ],
+   903
+  ],
+  [
+   [
+    "archers",
+    "electro-spirit",
+    "knight",
+    "rocket",
+    "skeletons",
+    "tesla",
+    "the-log",
+    "x-bow"
+   ],
+   385
+  ],
+  [
+   [
+    "archers",
+    "fireball",
+    "ice-spirit",
+    "knight",
+    "skeletons",
+    "tesla",
+    "the-log",
+    "x-bow"
+   ],
+   290
+  ],
+  [
+   [
+    "fireball",
+    "firecracker",
+    "goblins",
+    "ice-spirit",
+    "knight",
+    "tesla",
+    "the-log",
+    "x-bow"
+   ],
+   168
+  ]
+ ],
+ "top_decks": [
+  [
+   [
+    "arrows",
+    "bandit",
+    "battle-ram",
+    "electro-wizard",
+    "furnace",
+    "giant-skeleton",
+    "heal-spirit",
+    "lumberjack"
+   ],
+   8092
+  ],
+  [
+   [
+    "arrows",
+    "bomber",
+    "elite-barbarians",
+    "golem",
+    "mini-pekka",
+    "night-witch",
+    "phoenix",
+    "zap"
+   ],
+   6536
+  ],
+  [
+   [
+    "cannon",
+    "fireball",
+    "hog-rider",
+    "ice-golem",
+    "ice-spirit",
+    "musketeer",
+    "skeletons",
+    "the-log"
+   ],
+   5710
+  ],
+  [
+   [
+    "cannon",
+    "dart-goblin",
+    "goblin-barrel",
+    "ice-spirit",
+    "princess",
+    "skeleton-army",
+    "valkyrie",
+    "wall-breakers"
+   ],
+   4932
+  ],
+  [
+   [
+    "giant",
+    "heal-spirit",
+    "mini-pekka",
+    "sparky",
+    "tornado",
+    "vines",
+    "wizard",
+    "zap"
+   ],
+   4406
+  ],
+  [
+   [
+    "barbarian-barrel",
+    "furnace",
+    "goblin-hut",
+    "graveyard",
+    "ice-wizard",
+    "knight",
+    "poison",
+    "skeletons"
+   ],
+   4369
+  ],
+  [
+   [
+    "arrows",
+    "bowler",
+    "giant",
+    "giant-snowball",
+    "graveyard",
+    "guards",
+    "witch",
+    "zappies"
+   ],
+   4041
+  ],
+  [
+   [
+    "baby-dragon",
+    "balloon",
+    "barbarians",
+    "fireball",
+    "lava-hound",
+    "mega-minion",
+    "tombstone",
+    "zap"
+   ],
+   3848
+  ]
+ ]
+}
