@@ -4,30 +4,46 @@ import numpy as np
 from pipeline.live.barrel import KING_PX, BarrelWatch, answer_spot
 
 
-def _along(tower_px, frac):
-    return KING_PX + frac * (np.asarray(tower_px, float) - KING_PX)
+def _p(x, y):
+    return np.array([float(x), float(y)])
 
 
-def test_left_tower_barrel_confirmed_on_second_detection_then_answered_once():
-    w = BarrelWatch()
-    assert w.update_dets(37.5, [(_along((179, 825), 0.3), 0.8)]) is None
-    th = w.update_dets(38.0, [(_along((179, 825), 0.5), 0.8)])
-    assert th is not None and th.tower == "L" and th.x == 3.5
-    w.answered(38.0)
-    assert w.update_dets(38.5, [(_along((179, 825), 0.7), 0.8)]) is None   # same barrel, answered
+def test_barrel_rising_then_falling_left_is_confirmed_then_answered_once():
+    w2 = BarrelWatch()
+    assert w2.update_dets(37.0, [(_p(304, 212), 0.75)]) is None             # rises above the king first (auto20)
+    th2 = w2.update_dets(37.5, [(_p(240, 372), 0.6)])                        # first point past MIN_Y, falling
+    assert th2 is not None and th2.tower == "L"
+    w2 = BarrelWatch()
+    w2.update_dets(37.5, [(_p(240, 372), 0.6)])
+    th2 = w2.update_dets(38.0, [(_p(208, 468), 0.6)])
+    assert th2 is not None and th2.tower == "L" and th2.x == 3.5
+    w2.answered(38.0)
+    assert w2.update_dets(38.5, [(_p(200, 560), 0.8)]) is None              # same barrel, answered
 
 
-def test_static_or_backwards_or_off_line_is_not_a_barrel():
+def test_static_upward_or_sideways_is_not_a_barrel():
     w = BarrelWatch()
-    p = _along((538, 825), 0.5)
-    w.update_dets(10.0, [(p, 0.9)])
-    assert w.update_dets(10.5, [(p + 3, 0.9)]) is None                     # not moving away
+    for t in (1.0, 1.5, 2.0):
+        w.update_dets(t, [(_p(560, 276), 0.7)])                              # scenery peak
+    assert w.update_dets(2.5, [(_p(560, 276), 0.7), (_p(528, 436), 0.7)]) is None   # static one never pairs
     w = BarrelWatch()
-    w.update_dets(10.0, [(_along((538, 825), 0.6), 0.9)])
-    assert w.update_dets(10.5, [(_along((538, 825), 0.4), 0.9)]) is None   # toward the king
+    w.update_dets(10.0, [(_p(500, 600), 0.9)])
+    assert w.update_dets(10.5, [(_p(500, 450), 0.9)]) is None               # moving up the screen
     w = BarrelWatch()
-    w.update_dets(10.0, [(np.array([600.0, 300.0]), 0.9)])
-    assert w.update_dets(10.5, [(np.array([700.0, 330.0]), 0.9)]) is None  # heading off the board, no tower
+    w.update_dets(10.0, [(_p(300, 400), 0.9)])
+    assert w.update_dets(10.5, [(_p(500, 420), 0.9)]) is None               # sideways
+
+
+def test_skeleton_barrel_in_lane_close_to_tower():
+    from pipeline.live.perception import Detection
+    w = BarrelWatch()
+    far = Detection("skeleton_barrel", 1, 14.5 / 18, 15.0 / 32, 0.8, "skeleton_barrel")
+    near = Detection("skeleton_barrel", 1, 14.0 / 18, 21.5 / 32, 0.8, "skeleton_barrel")
+    assert w.skeleton_barrel(5.0, [far]) is None
+    th = w.skeleton_barrel(6.0, [near])
+    assert th is not None and th.tower == "R"
+    w.answered(6.0)
+    assert w.skeleton_barrel(7.0, [near]) is None
 
 
 def test_answer_spots():

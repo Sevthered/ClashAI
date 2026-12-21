@@ -1,9 +1,8 @@
 """Goblin Barrel in flight -> where it lands -> the answer (research/2026-12-21-barrel-miner/PLAN.md, S3).
 
-``BarrelWatch.update(t, frame)`` runs ``flight_det`` (barrel_v1) on the frame and keeps detections that move AWAY from
-the enemy king tower along one line. Two such detections within ``PAIR_S`` confirm a barrel; the tower of mine
-closest to the line from the king through the latest detection is the target (barrels are aimed at towers: every
-auto18 landing was beside a princess tower). The answer is cast at once: tap-to-live is 1.2-1.9 s (matches 14-15)
+``BarrelWatch.update(t, frame)`` runs ``flight_det`` (barrel_v1) on the frame. Two detections within ``PAIR_S`` moving
+down the screen confirm a barrel; the princess tower on its side is the target (barrels are aimed at towers: every
+auto18 / auto20 landing was beside a princess tower). The answer is cast at once: tap-to-live is 1.2-1.9 s (matches 14-15)
 and a barrel is visible ~2-2.6 s before its goblins are read, so a cast now goes live as they land. The Log goes
 LOG_BEHIND tiles behind the tower's front (it rolls toward the enemy, through the goblins); an Electro Spirit
 goes in front of the tower.
@@ -17,12 +16,22 @@ from typing import Optional
 import numpy as np
 
 MODEL = Path(__file__).resolve().parents[2] / "models" / "flight" / "barrel_v1" / "model.pt"
-THR = 0.6
+THR = 0.5
 KING_PX = np.array([359.0, 234.0])
-# my towers: (name, frame px centre, tile x) -- mi9se_720x1280 through the device warp
-# (princess towers only: a Log behind the King tower does not fit the board, and King-tower barrels are rare)
+# my princess towers: (name, frame px centre, tile x) -- mi9se_720x1280 through the device warp (a Log behind the King
+# tower does not fit the board, and King-tower barrels are rare)
 MY_TOWERS = (("L", np.array([179.0, 825.0]), 3.5), ("R", np.array([538.0, 825.0]), 14.5))
-PAIR_S, ANGLE_TOL_DEG, MAX_LINE_PX, MIN_STEP_PX = 1.2, 20.0, 90.0, 20.0
+# auto20: the barrel first RISES above the king on screen (y 180-212 < 234) and its screen path curves, so a straight
+# king -> barrel line misses the tower by ~250 px. Confirm instead on two detections moving DOWN the screen
+# (>= MIN_DROP_PX within PAIR_S, mostly vertical, the later one past MIN_Y), and take the tower on that side.
+PAIR_S, MIN_DROP_PX, MIN_Y, MAX_DX_PER_DY = 1.2, 20.0, 300.0, 1.5
+# Fixed false peaks (auto20 / auto19: on the enemy princess towers, scores 0.3-0.8): a detection with STATIC_N earlier
+# detections within STATIC_R px in the last STATIC_S is scenery, never half of a pair (a barrel crosses ~100 px a read)
+STATIC_R, STATIC_S, STATIC_N = 25.0, 3.0, 2
+# Skeleton Barrel (a flying unit the reader names): it drops its skeletons at the tower it reaches. Cast the answer
+# when it is SKEL_Y0..SKEL_Y1 tiles from the top in a princess lane (~1.5 s from the tower at 1.5 tiles/s), so the Log
+# goes live as they fall.
+SKEL_Y0, SKEL_Y1, SKEL_LANE_DX = 20.5, 23.5, 3.5
 LOG_Y, SPIRIT_Y = 28.5, 23.5            # tiles from the top: behind the princess tower / in front of it
 DONE_S = 4.0                             # one answer per barrel; a new barrel needs this long after
 
@@ -38,11 +47,12 @@ class BarrelThreat:
 class BarrelWatch:
     model_path: Path = MODEL
     dets: list = field(default_factory=list)      # (t, frame px np.array, score)
+    seen: list = field(default_factory=list)      # (t, frame px) of every detection, for the static test
     answered_t: Optional[float] = None
     _model: object = None
 
     def reset(self) -> None:
-        self.dets, self.answered_t = [], None
+        self.dets, self.seen, self.answered_t = [], [], None
 
     def _detect(self, frame: np.ndarray) -> list:
         import torch
@@ -62,35 +72,43 @@ class BarrelWatch:
 
     def update_dets(self, t: float, found: list) -> Optional[BarrelThreat]:
         """``found``: [(frame px np.array, score)] on this read -> a confirmed, unanswered barrel's target, or None."""
-        self.dets = [d for d in self.dets if t - d[0] <= PAIR_S]
+        self.seen = [x for x in self.seen if t - x[0] <= STATIC_S]
+        static = [p for p, _ in found
+                  if sum(1 for t0, q in self.seen if t0 < t and np.linalg.norm(p - q) <= STATIC_R) >= STATIC_N]
+        self.seen += [(t, p) for p, _ in found]
+        found = [(p, s) for p, s in found if not any(np.linalg.norm(p - q) <= STATIC_R for q in static)]
+        self.dets = [d for d in self.dets if t - d[0] <= PAIR_S
+                     and not any(np.linalg.norm(d[1] - q) <= STATIC_R for q in static)]   # its first sightings too
         best = None
         for p, s in found:
-            v = p - KING_PX
-            if v[1] <= 0:                                  # above the king: not a barrel from it
+            if p[1] < MIN_Y:
                 continue
             for t0, q, _ in self.dets:
-                w = q - KING_PX
-                if t0 >= t or np.linalg.norm(v) - np.linalg.norm(w) < MIN_STEP_PX:
-                    continue                               # must move away from the king
-                cosang = float(v @ w / (np.linalg.norm(v) * np.linalg.norm(w)))
-                if cosang < np.cos(np.radians(ANGLE_TOL_DEG)):
+                dy, dx = p[1] - q[1], abs(p[0] - q[0])
+                if t0 >= t or dy < MIN_DROP_PX or dx > MAX_DX_PER_DY * dy + 40:
                     continue
-                u = v / np.linalg.norm(v)
-                cands = []
-                for name, c, tx in MY_TOWERS:
-                    r = c - KING_PX
-                    along = float(r @ u)
-                    perp = float(np.linalg.norm(r - along * u))
-                    if along > np.linalg.norm(v) and perp <= MAX_LINE_PX:
-                        cands.append((perp, name, tx))
-                if cands:
-                    perp, name, tx = min(cands)
-                    best = BarrelThreat(name, tx, t)
+                name, _, tx = MY_TOWERS[0] if p[0] < KING_PX[0] else MY_TOWERS[1]
+                best = BarrelThreat(name, tx, t)
         for p, s in found:
             self.dets.append((t, p, s))
         if best is None or (self.answered_t is not None and t - self.answered_t < DONE_S):
             return None
         return best
+
+    def skeleton_barrel(self, t: float, units) -> Optional[BarrelThreat]:
+        """A Skeleton Barrel (real read) SKEL_Y0..SKEL_Y1 tiles from the top within SKEL_LANE_DX of a princess lane."""
+        if self.answered_t is not None and t - self.answered_t < DONE_S:
+            return None
+        for u in units:
+            if u.side != 1 or u.bab != "skeleton_barrel" or getattr(u, "held", False):
+                continue
+            x, y = u.x * 18, u.y * 32
+            if not SKEL_Y0 <= y <= SKEL_Y1:
+                continue
+            for name, _, tx in MY_TOWERS:
+                if abs(x - tx) <= SKEL_LANE_DX:
+                    return BarrelThreat(name, tx, t)
+        return None
 
     def answered(self, t: float) -> None:
         self.answered_t = t

@@ -197,11 +197,21 @@ def train(a) -> int:
         return cache[p].astype(np.float32)
 
     pos, neg = build(a.labels, a.frames, a.neg_frames)
-    hold = [s for s in pos if s.t_sec is not None and s.t_sec >= a.holdout_after]
+    hold_dirs = {str(Path(d)) for d in a.holdout_frames}
+    hold = [s for s in pos if (s.t_sec is not None and s.t_sec >= a.holdout_after) or str(s.path.parent) in hold_dirs]
     tr_pos = [s for s in pos if s not in hold]
-    rng.shuffle(neg)
-    n_neg_val = len(neg) // 5
-    val_neg, tr_neg = neg[:n_neg_val], neg[n_neg_val:]
+    # validation negatives: the LAST ``neg_holdout`` share (by time) of each negative directory, so val frames come
+    # from matches the model never saw (a random split leaks neighbouring frames of the same moment)
+    val_neg, tr_neg = [], []
+    by_dir: dict = {}
+    for s_ in neg:
+        by_dir.setdefault(str(s_.path.parent), []).append(s_)
+    for d_, ss in by_dir.items():
+        ss.sort(key=lambda x: frame_ms(x.path))
+        k = int(len(ss) * (1 - a.neg_holdout))
+        (val_neg if d_ in hold_dirs else tr_neg).extend(ss if d_ in hold_dirs else ss[:k])
+        if d_ not in hold_dirs:
+            val_neg.extend(ss[k:])
     print(f"positives train {len(tr_pos)} (events {sorted({s.event for s in tr_pos})}) holdout {len(hold)} "
           f"(events {sorted({s.event for s in hold})}); negatives train {len(tr_neg)} val {len(val_neg)}", flush=True)
     paster = Paster(tr_pos, inp)
@@ -275,6 +285,8 @@ def main(argv=None) -> int:
     t.add_argument("--frames", type=Path, nargs="+", required=True)
     t.add_argument("--neg-frames", type=Path, nargs="*", default=[])
     t.add_argument("--holdout-after", type=float, default=1e9, help="landings at t_sec >= this are held out")
+    t.add_argument("--holdout-frames", type=Path, nargs="*", default=[], help="frame dirs held out whole (test)")
+    t.add_argument("--neg-holdout", type=float, default=0.3, help="last share of each other dir's negatives -> val")
     t.add_argument("--out", type=Path, required=True)
     t.add_argument("--steps", type=int, default=1500)
     t.add_argument("--bs", type=int, default=32)
