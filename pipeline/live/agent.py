@@ -37,6 +37,12 @@ COSTS = {"x_bow": 6, "tesla": 4, "knight": 3, "archers": 3, "fireball": 4, "skel
 # the gate sat at 0.14-0.28 with 4-8 elixir while towers fell (8% of decisions above tau 0.35). Matching the training
 # rows on that match's logged reads: 25%.
 OPP_ELIXIR_PRIOR = 5.8
+# Lead: the simulator path shows the policy the board extrapolated 26 ticks (1.3 s) ahead to cover its action delay
+# (e1_eval cfg extrapolate_ticks); live, a tap lands ~0.5-1 s after the frame it was decided on (0.5 s loop, ~0.1 s
+# reads, the two-read hand check, ~0.2 s tap-to-game). Without it Tesla went down after Hogs / Rams had crossed
+# (matches 2-6). Enemy units are moved along their own measured velocity by LEAD_S; MAX_SPEED (tiles/s, BuildABot
+# unit_tracker) caps a velocity from a mismatched pair; a unit seen once has no velocity and stays put.
+LEAD_S, MAX_SPEED, VEL_MATCH_R = 0.7, 3.0, 2.0
 # My own building can fire the detector's ENEMY channel (match 1: my X-Bow at tile (2.6, 20) read as theirs): an enemy
 # detection of a unit my cards make, within OWN_PLAY_R tiles of where I played that card in the last OWN_PLAY_S, is mine.
 OWN_PLAY_R, OWN_PLAY_S = 2.0, 40.0
@@ -51,7 +57,13 @@ class TowerTracker:
     missing read keeps the last value; a princess unread for ``rubble_s`` after being damaged below ``rubble_frac``
     counts as destroyed (0)."""
 
+    # A drop bigger than this needs the NEXT reading to agree (within BIG_DROP_AGREE) before it is taken (BuildABot
+    # HPFilter BIG_DROP): match 6 of 2026-12-21 read one tower as 2726 and 276 alternately (a dropped digit) and held
+    # it at 9% for a minute, which the policy took as a tower to finish.
+    BIG_DROP, BIG_DROP_AGREE = 1000.0, 0.03
+
     def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0):
+        self.pending_low: list[Optional[float]] = [None] * 6
         self.max = [None] * 6
         self.cur: list[Optional[float]] = [None] * 6
         self.unread_since: list[Optional[float]] = [None] * 6
@@ -63,10 +75,19 @@ class TowerTracker:
             if v is not None:
                 if self.max[i] is None or (self.cur[i] is None and v > self.max[i]):
                     self.max[i] = float(v)
-                if self.cur[i] is None or v <= self.cur[i]:
+                big = self.cur[i] is not None and self.cur[i] - v > self.BIG_DROP
+                if big:
+                    pl = self.pending_low[i]
+                    if pl is not None and abs(pl - v) <= self.BIG_DROP_AGREE * max(pl, 1.0):
+                        self.cur[i], self.pending_low[i], self.higher_since[i] = float(v), None, None
+                    else:
+                        self.pending_low[i] = float(v)       # wait for the next reading to agree
+                elif self.cur[i] is None or v <= self.cur[i]:
                     self.cur[i] = float(v)
                     self.higher_since[i] = None
+                    self.pending_low[i] = None
                 elif self.higher_since[i] is None:
+                    self.pending_low[i] = None
                     self.higher_since[i] = now
                 elif now - self.higher_since[i] >= self.recover_s and v <= self.max[i]:
                     self.cur[i] = float(v)
@@ -110,6 +131,8 @@ class LivePolicy:
         self.costs = [float(COSTS[next(k for k, s in self.slot_of_bab.items() if s == slot)]) for slot in range(8)]
         self.done: list[tuple[int, int, float, float]] = []    # my accepted plays (tick, slot, x, y)
         self.prev_hand: Optional[list] = None                   # the previous read's hand (stability check)
+        self.lead_s = LEAD_S
+        self.prev_enemy: list = []                               # (t, bab, x_tiles, y_tiles) of the last read
         from .perception import game_data
         cards = game_data()["cards"]
         self.units_of = {c: set(cards[c].get("units") or []) for c in XBOW30_BAB}
@@ -124,6 +147,30 @@ class LivePolicy:
             if d.side == 1 and any(d.bab in self.units_of[c] and np.hypot((d.x - x) * 18, (d.y - y) * 32) <= OWN_PLAY_R
                                    for c, x, y in recent):
                 d.side = 0
+
+    def lead(self, reads) -> dict:
+        """In place: each ENEMY detection moved by its velocity (from the nearest same-name detection of the last read)
+        x ``lead_s``; returns {"moved": n, "max_tiles": largest shift}. Call once per read, after ``own_fix``."""
+        t = float(reads.t_sec)
+        cur = [(d, d.x * 18, d.y * 32) for d in reads.units if d.side == 1]
+        moved, big = 0, 0.0
+        prev = [p for p in self.prev_enemy if 0 < t - p[0] <= 1.5]
+        for d, x, y in cur:
+            cands = [p for p in prev if p[1] == d.bab and np.hypot(x - p[2], y - p[3]) <= VEL_MATCH_R]
+            if not cands or self.lead_s <= 0:
+                continue
+            p = min(cands, key=lambda p: np.hypot(x - p[2], y - p[3]))
+            dt = t - p[0]
+            vx, vy = (x - p[2]) / dt, (y - p[3]) / dt
+            sp = float(np.hypot(vx, vy))
+            if sp > MAX_SPEED:
+                vx, vy = vx * MAX_SPEED / sp, vy * MAX_SPEED / sp
+            nx, ny = x + vx * self.lead_s, y + vy * self.lead_s
+            d.x, d.y = float(np.clip(nx / 18, 0, 1)), float(np.clip(ny / 32, 0, 1))
+            moved += 1
+            big = max(big, float(np.hypot(nx - x, ny - y)))
+        self.prev_enemy = [(t, d.bab, x, y) for d, x, y in cur]   # the MEASURED positions, not the led ones
+        return {"moved": moved, "max_tiles": round(big, 2)}
 
     def board(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR):
         from pipeline import obs_contract as OC
@@ -246,6 +293,7 @@ def run_offline(a) -> int:
     from .perception import Perception
     from .opp_plays import LiveOppElixir
     perc, pol, towers, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), TowerTracker(), LiveOppElixir()
+    pol.lead_s = a.lead_s
     files = sorted(Path(a.frames).glob("frame_*.png"))
     plays = 0
     with open(a.log, "w", encoding="utf-8") as log:
@@ -258,6 +306,7 @@ def run_offline(a) -> int:
             frac, alive = towers.update(r.tower_hp, now)
             pol.own_fix(r)
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
+            pol.lead(r)
             d = pol.decide(r, frac, alive, oe)
             plays += int(d["play"])
             log.write(json.dumps({"frame": f.name, "reads": _jsonable(r), "tower_frac": frac, "decision": d,
@@ -279,6 +328,7 @@ def run_live(a) -> int:
     from .opp_plays import LiveOppElixir
     from .spells import SpellInference
     perc, pol, opp, spells = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir(), SpellInference()
+    pol.lead_s = a.lead_s
     profile = load_device(a.device)
     warp = device_warp(profile, OC.load_deck("xbow30"))
     log = open(a.log, "a", encoding="utf-8")
@@ -319,7 +369,7 @@ def run_live(a) -> int:
                 last_battle = now
                 if not in_match:
                     in_match, towers = True, TowerTracker()
-                    pol.done, pol.prev_hand = [], None
+                    pol.done, pol.prev_hand, pol.prev_enemy = [], None, []
                     opp.reset()
                     spells.reset()
                     print("match started", flush=True)
@@ -328,8 +378,9 @@ def run_live(a) -> int:
                 pol.own_fix(r)
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
                 sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
+                led = pol.lead(r)                                   # after the counter / spells: they track measured
                 d = pol.decide(r, frac, alive, oe)
-                rec = {"spells": [_spell_json(e) for e in sp],"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
+                rec = {"spells": [_spell_json(e) for e in sp], "lead": led,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                        "decision": d, "opp_cycle": opp.cycle.state(),
                        "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
                 if d["play"] and not a.dry_run:
@@ -379,6 +430,8 @@ def main(argv=None) -> int:
     ap.add_argument("--matches", type=int, default=1, help="stop after this many matches (0 = run until Ctrl-C)")
     ap.add_argument("--device", default="mi9se_720x1280")
     ap.add_argument("--dry-run", action="store_true", help="decide and log, never tap")
+    ap.add_argument("--lead-s", type=float, default=LEAD_S,
+                    help="move enemy units this many seconds along their velocity before the policy sees them (0 = off)")
     ap.add_argument("--save-frames", type=Path, default=None, help="also save phone frames (JPEG) here, for labelling")
     ap.add_argument("--save-fps", type=float, default=4.0)
     ap.add_argument("--no-opp-counter", dest="opp_counter", action="store_false",

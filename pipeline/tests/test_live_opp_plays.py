@@ -84,20 +84,23 @@ def test_counter_charges_and_drops_the_unaffordable():
     assert e < e0 + 6 * 20 * 0.0178 - 3.9                              # paid 4 out of the 6 s of regen
 
 
-def test_tower_tracker_recovers_from_a_low_misread_and_a_wrong_rubble_call():
+def test_tower_tracker_rejects_a_low_misread_and_still_calls_real_rubble():
     from pipeline.live.agent import TowerTracker
     tt = TowerTracker()
-    full = [None, 3052, 3052, None, 3052, 3052]
-    tt.update(full, 0.0)
-    tt.update([None, 3052, 3052, None, 3052, 257], 1.0)              # a misread: 2572 read as 257
-    for t in (1.5, 2.0, 2.5, 3.0, 3.5):                              # then unread: the rubble rule fires
+    tt.update([None, 3052, 3052, None, 3052, 3052], 0.0)
+    tt.update([None, 3052, 3052, None, 3052, 257], 1.0)              # a misread: 2572 read as 257, never confirmed
+    for t in (1.5, 2.0, 2.5, 3.0, 3.5):
+        frac, alive = tt.update([None] * 6, t)
+    assert frac[5] == 1.0 and alive[5]                               # not taken, so no rubble call either
+    for t, v in ((4.0, 2100), (4.5, 1200), (5.0, 700), (5.5, 300)):   # a real fall, steps under BIG_DROP
+        frac, alive = tt.update([None, 3052, 3052, None, 3052, v], t)
+    for t in (6.0, 6.5, 7.0, 7.5, 8.0):                               # then rubble: no number for 2 s
         frac, alive = tt.update([None] * 6, t)
     assert frac[5] == 0.0 and not alive[5]
-    tt.update([None, 3052, 3052, None, 3052, 2572], 4.0)
-    frac, alive = tt.update([None, 3052, 3052, None, 3052, 2572], 4.5)
-    assert frac[5] == 0.0                                            # one higher read is not enough
-    frac, alive = tt.update([None, 3052, 3052, None, 3052, 2572], 5.0)
-    assert abs(frac[5] - 2572 / 3052) < 1e-6 and alive[5]            # held for 1 s: restored
+    tt.update([None, 3052, 3052, None, 3052, 300], 8.5)               # a late reading of the old value
+    frac, alive = tt.update([None, 3052, 3052, None, 3052, 300], 9.0)
+    frac, alive = tt.update([None, 3052, 3052, None, 3052, 300], 9.6)
+    assert abs(frac[5] - 300 / 3052) < 1e-6                           # held 1 s: the rubble call is undone
 
 
 def test_opp_cycle_locks_the_deck_and_tracks_the_hand():
@@ -114,3 +117,38 @@ def test_opp_cycle_locks_the_deck_and_tracks_the_hand():
     s = c.state()
     assert "goblin_gang" not in s["deck"] and s["last4"][-1] is None
     assert set(s["in_hand"]) >= {"musketeer", "cannon", "ice_golem"}  # the unknown play widens the hand
+
+
+def test_lead_moves_an_enemy_along_its_velocity_and_caps_the_speed():
+    from types import SimpleNamespace
+    import numpy as np
+    from pipeline.live.agent import LivePolicy
+    from pipeline.live.perception import Detection
+    pol = LivePolicy.__new__(LivePolicy)                          # lead() needs only these two fields
+    pol.lead_s, pol.prev_enemy = 0.7, []
+    r0 = SimpleNamespace(t_sec=10.0, units=[Detection("hog_rider", 1, 3.5 / 18, 14.0 / 32, 0.9, "hog_rider")])
+    assert pol.lead(r0)["moved"] == 0                             # first sighting: no velocity
+    r1 = SimpleNamespace(t_sec=10.5, units=[Detection("hog_rider", 1, 3.5 / 18, 15.0 / 32, 0.9, "hog_rider")])
+    pol.lead(r1)
+    assert abs(r1.units[0].y * 32 - (15.0 + 2.0 * 0.7)) < 1e-6     # 2 tiles/s down the board, 0.7 s ahead
+    r2 = SimpleNamespace(t_sec=11.0, units=[Detection("hog_rider", 1, 3.5 / 18, 16.9 / 32, 0.9, "hog_rider")])
+    pol.lead(r2)                                                   # measured 15.0 -> 16.9: 3.8 tiles/s, capped at 3
+    assert abs(r2.units[0].y * 32 - (16.9 + 3.0 * 0.7)) < 1e-6
+    mine = SimpleNamespace(t_sec=11.5, units=[Detection("knight", 0, 0.5, 0.7, 0.9, "knight")])
+    pol.lead(mine)
+    assert (mine.units[0].x, mine.units[0].y) == (0.5, 0.7)         # my units are never moved
+
+
+def test_tower_tracker_ignores_a_dropped_digit_that_alternates():
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 3052, 3052, None, 3052, 2761], 0.0)
+    t = 1.0
+    for v in [276, 2726, 276, 2726, None, 276, 2726]:                 # match 6: "2726" read as "276" every other frame
+        frac, _ = tt.update([None, 3052, 3052, None, 3052, v], t)
+        t += 0.5
+    assert abs(frac[5] - 2726 / 2761) < 1e-6                         # max = first reading; never took 276
+    for v in [1500, 1490]:                                            # a real big drop: two readings agree
+        frac, _ = tt.update([None, 3052, 3052, None, 3052, v], t)
+        t += 0.5
+    assert abs(frac[5] - 1490 / 2761) < 1e-6
