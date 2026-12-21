@@ -525,6 +525,12 @@ def run_live(a) -> int:
                 print(f"stream is {src.stream_size}, expected 720x1280: run `adb shell wm size 720x1280` first")
                 return 2
             ctl = Controller(link.send, lambda: src.stream_size, profile, warp)
+            from .foreground import ForegroundWatch, OFFICIAL_PKG
+            from .scrcpy_link import find_adb
+            fg = ForegroundWatch(find_adb()).start()
+            if not fg.official():
+                print(f"foreground app is {fg.pkg!r}, not {OFFICIAL_PKG}: no taps until the official app is in front",
+                      flush=True)
             saver = FrameSaver(src, a.save_frames, a.save_fps).start() if a.save_frames else None
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
             print("waiting for a match (start it on the phone) ...", flush=True)
@@ -572,7 +578,10 @@ def run_live(a) -> int:
                 rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                        "decision": d, "opp_cycle": opp.cycle.state(),
                        "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
-                if d["play"] and not a.dry_run:
+                if d["play"] and not a.dry_run and not fg.official():
+                    rec["foreground_block"] = fg.pkg                 # decided, never tapped: not the official app
+                    print(f"t={r.t_sec:.0f} not tapping: foreground {fg.pkg!r}", flush=True)
+                elif d["play"] and not a.dry_run:
                     pos = d["hand_pos"]
                     card_px, cell_px = ctl.play(pos, d["x"], d["y"])
                     rec.update(card_px=card_px, cell_px=cell_px)
