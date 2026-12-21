@@ -32,3 +32,9 @@ def test_trophy_road_result_has_ok_right_of_play_again():
     assert screen(img) == "result"
     x, y = ok_button(img)
     assert 440 <= x * 720 <= 500 and 1150 <= y * 1280 <= 1185
+
+
+def test_leave_round_popup():
+    img = np.zeros((1280, 720, 3), np.uint8)
+    img[820:890, 100:620] = np.asarray(Image.open(DATA / "menus_leave_popup.png").convert("RGB"))
+    assert screen(img) == "leave_popup"

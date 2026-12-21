@@ -515,7 +515,7 @@ def run_offline(a) -> int:
             frac, alive = towers.update(r.tower_hp, now)
             pol.own_fix(r)
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
-            bt = bw.update(r.t_sec, img) if bw is not None else None
+            bt = (bw.update(r.t_sec, img) or bw.skeleton_barrel(r.t_sec, r.units)) if bw is not None else None
             pol.lead(r)
             pol.coast(r, hold=a.coast)
             d = pol.decide(r, frac, alive, oe, barrel=bt)
@@ -575,7 +575,8 @@ def run_live(a) -> int:
             saver = FrameSaver(src, a.save_frames, a.save_fps).start() if a.save_frames else None
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
             next_nav, idle_since, warned = 0.0, time.monotonic(), False
-            from .menus import BATTLE_TAP, ok_button, screen
+            from .menus import BATTLE_TAP, GIFT_TAP, STAY_TAP, ok_button, screen
+            gift_tapped = False
             print("auto-queue: OK on the result screen, Battle on the menu" if a.auto_queue
                   else "waiting for a match (start it on the phone) ...", flush=True)
             while True:
@@ -591,11 +592,21 @@ def run_live(a) -> int:
                 if not r.in_battle and a.auto_queue and now >= next_nav and fg.official():
                     scr = screen(fr.image)
                     more = not a.matches or matches + int(in_match) < a.matches
-                    if scr == "result" or (scr == "menu" and more and not in_match):
-                        ctl.tap_frame(*(ok_button(fr.image) if scr == "result" else BATTLE_TAP))
-                        next_nav, idle_since, warned = now + (3.0 if scr == "result" else 6.0), now, False
-                        print(f"auto-queue: {scr} -> tap {'OK' if scr == 'result' else 'Battle'}", flush=True)
-                        log.write(json.dumps({"event": "nav", "screen": scr, "time": time.time()}) + "\n")
+                    act = None
+                    if scr == "leave_popup":                   # never leave the Gift Tokens round: Stay
+                        act, tap, wait = "Stay", STAY_TAP, 2.0
+                    elif scr == "result" and not gift_tapped:  # pick the gift first (operator: lock in the tokens)
+                        act, tap, wait = "gift box", GIFT_TAP, 5.0
+                        gift_tapped = True
+                    elif scr == "result":
+                        act, tap, wait = "OK", ok_button(fr.image), 3.0
+                    elif scr == "menu" and more and not in_match:
+                        act, tap, wait = "Battle", BATTLE_TAP, 6.0
+                    if act is not None:
+                        ctl.tap_frame(*tap)
+                        next_nav, idle_since, warned = now + wait, now, False
+                        print(f"auto-queue: {scr} -> tap {act}", flush=True)
+                        log.write(json.dumps({"event": "nav", "screen": scr, "tap": act, "time": time.time()}) + "\n")
                         log.flush()
                     elif now - idle_since > 120 and not warned:
                         warned = True
@@ -613,6 +624,7 @@ def run_live(a) -> int:
                 last_battle = idle_since = now
                 r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
                 if not in_match:
+                    gift_tapped = False
                     in_match, towers = True, TowerTracker()
                     pol.done, pol.prev_hand, pol.prev_enemy, pol.last_elixir = [], None, [], None
                     pol.tracks = []
@@ -631,7 +643,7 @@ def run_live(a) -> int:
                 pol.own_fix(r)
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
                 sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
-                bt = bw.update(r.t_sec, fr.image) if bw is not None else None
+                bt = (bw.update(r.t_sec, fr.image) or bw.skeleton_barrel(r.t_sec, r.units)) if bw is not None else None
                 led = pol.lead(r)                                   # after the counter / spells: they track measured
                 n_held = pol.coast(r, hold=a.coast)
                 d = pol.decide(r, frac, alive, oe, barrel=bt)

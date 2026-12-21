@@ -17,6 +17,10 @@ MIN_FRAC = 0.3
 # The Trophy Road result screen puts "Play Again" left of OK, so OK sits at x ~466, not 360: find the blue button in
 # the bottom band instead (columns of the band with >= OK_COL_FRAC blue rows; the widest run is the button).
 OK_BAND, OK_COL_FRAC, OK_MIN_W = (200, 1135, 700, 1200), 0.5, 80
+# Gift Tokens event (2026-12-21): the result screen has a gift box (bottom right) to pick before leaving; OK first
+# brings "Leave the round? You haven't locked in!" with a green Stay (left) and a red Leave (right).
+GIFT_TAP = (645 / 720, 1165 / 1280)
+STAY_BOX, LEAVE_BOX, STAY_TAP = (120, 835, 310, 875), (410, 835, 600, 875), (215 / 720, 855 / 1280)
 
 
 def _frac(img: np.ndarray, box, test) -> float:
@@ -54,10 +58,20 @@ def ok_button(img: np.ndarray):
     return ((x0 + best_start + best / 2) / 720, (y0 + y1) / 2 / 1280)
 
 
+def _green(p):
+    return (p[:, 1] > 180) & (p[:, 0] < 140) & (p[:, 2] < 150)
+
+
+def _red(p):
+    return (p[:, 0] > 210) & (p[:, 1] < 120) & (p[:, 2] < 130)
+
+
 def screen(img: np.ndarray) -> str:
-    """'menu' | 'result' | 'other' for a 720x1280 RGB frame."""
+    """'leave_popup' | 'menu' | 'result' | 'other' for a 720x1280 RGB frame."""
     if img.shape[0] != 1280 or img.shape[1] != 720:
         return "other"
+    if _frac(img, STAY_BOX, _green) >= MIN_FRAC and _frac(img, LEAVE_BOX, _red) >= MIN_FRAC:
+        return "leave_popup"
     if ok_button(img) is not None:
         return "result"
     if _frac(img, BATTLE_BOX, _yellow) >= MIN_FRAC:
