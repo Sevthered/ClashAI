@@ -53,3 +53,41 @@ def test_gift_add_to_tree():
     img = np.zeros((1280, 720, 3), np.uint8)
     img[1040:1120, 200:520] = np.asarray(Image.open(DATA / "menus_gift_tree.png").convert("RGB"))
     assert screen(img) == "gift_add"
+
+
+def _rows(name):
+    """Rows 160-440 at full width (stars and backdrop edges)."""
+    img = np.zeros((1280, 720, 3), np.uint8)
+    img[160:440] = np.asarray(Image.open(DATA / f"menus_{name}.png").convert("RGB"))
+    return img
+
+
+def test_reward_chest_and_its_reward():
+    for name in ("chest1", "chest2", "chest3", "reward2", "reward3"):
+        assert screen(_rows(name)) == "chest", name
+
+
+def test_chest_needs_mirrored_stars_and_matching_edges():
+    img = _rows("chest2")
+    lone = img.copy()
+    lone[:, 360:491] = 0                                # one of the two stars gone
+    assert screen(lone) == "other"
+    lit = img.copy()
+    lit[:, 704:716] = 255                               # not the symmetric reward backdrop
+    assert screen(lit) == "other"
+
+
+def test_chest_tap_misses_every_menu_button():
+    from pipeline.live.menus import BATTLE_BOX, CHEST_TAP, OK_BAND
+    x, y = CHEST_TAP[0] * 720, CHEST_TAP[1] * 1280
+    assert not (BATTLE_BOX[1] <= y <= BATTLE_BOX[3])
+    assert y < OK_BAND[1]
+
+
+def test_result_screen_with_the_clock_still_lit_is_not_a_battle():
+    from pipeline.live.menus import frozen_result
+    img = np.zeros((1280, 720, 3), np.uint8)
+    img[960:1200, 200:700] = np.asarray(Image.open(DATA / "menus_result_trophy.png").convert("RGB"))
+    assert frozen_result(img, None)
+    assert not frozen_result(img, 5)                    # elixir reads: a battle, whatever is blue down there
+    assert not frozen_result(_frame("battle"), None)

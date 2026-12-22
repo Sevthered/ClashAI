@@ -150,6 +150,7 @@ class Detection:
     y0: Optional[float] = None                # measured y (tiles from the top) before LivePolicy.lead moved it
     vy: Optional[float] = None                # measured y velocity (tiles/s, + = toward me); None = not measured
     vx: Optional[float] = None                # measured x velocity (tiles/s); None = not measured
+    scores: Optional[np.ndarray] = field(default=None, compare=False, repr=False)   # enemy only: every unit's score here
 
 
 @dataclass
@@ -408,9 +409,11 @@ class Perception:
                 continue
             kept.append(foot)
             u = self.units[int(ch[k]) // 2]
+            r, c = int(rows[k]), int(cols[k])            # every name's best score around the cell, for names.EnemyNamer
+            sc = probs[1::2, max(0, r - 1):r + 2, max(0, c - 1):c + 2].max((1, 2)) if int(ch[k]) % 2 else None
             out.append(Detection(self.key_of.get(u), int(ch[k]) % 2,
                                  float(np.clip(foot[1] / COLS, 0, 1)), float(np.clip(foot[0] / ROWS, 0, 1)),
-                                 float(scores[k]), u))
+                                 float(scores[k]), u, scores=sc))
         # one body, both channels (match 12: each of my Archers also read as an enemy Archer on the same tile): drop
         # the weaker of a same-name pair closer than DUP_R tiles on opposite sides
         drop = set()

@@ -20,7 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Optional
 
@@ -613,7 +613,7 @@ def _spell_json(e) -> dict:
 
 
 def _jsonable(r) -> dict:
-    out = asdict(r)
+    out = asdict(replace(r, units=[replace(u, scores=None) for u in r.units]))
     row = lambda u: [u["bab"], u["side"], round(u["x"] * 18, 2), round(u["y"] * 32, 2), round(u["score"], 2)]
     out["held_units"] = [row(u) for u in out["units"] if u.get("held")]   # carried, not read: kept out of "units"
     out["units"] = [row(u) for u in out["units"] if not u.get("held")]
@@ -632,6 +632,14 @@ def barrel_threat(bw, opp, t: float, image, units):
     return bw.update(t, image) or bw.skeleton_barrel(t, units)
 
 
+def make_namer(a, perc):
+    """The enemy namer (``--name-fix``, pipeline.live.names), or None."""
+    if not a.name_fix:
+        return None
+    from .names import EnemyNamer
+    return EnemyNamer(perc.units, perc.key_of)
+
+
 def run_offline(a) -> int:
     from PIL import Image
     from .perception import Perception
@@ -639,9 +647,10 @@ def run_offline(a) -> int:
     perc, pol, opp = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir()
     towers = TowerTracker(my_king_max=MY_KING_FULL)
     pol.lead_s = a.lead_s
+    namer = make_namer(a, perc)
     clock = MatchClock()
     from .barrel import BarrelWatch
-    bw = BarrelWatch() if a.barrel_watch else None
+    bw = BarrelWatch(launch_rule=a.barrel_launch) if a.barrel_watch else None
     # record.py frames (frame_<i>_<ms>.png) or --save-frames JPEGs (f_<monotonic ms>.jpg)
     files = sorted(Path(a.frames).glob("frame_*.png")) or sorted(Path(a.frames).glob("f_*.jpg"))
     plays, standing, last_raw = 0, (True,) * 6, None
@@ -657,6 +666,8 @@ def run_offline(a) -> int:
                 towers, standing = TowerTracker(my_king_max=MY_KING_FULL), (True,) * 6
                 clock.reset()
                 opp.reset()
+                if namer is not None:
+                    namer.reset()
                 perc.reset_towers()
                 if bw is not None:
                     bw.reset()
@@ -666,6 +677,7 @@ def run_offline(a) -> int:
             frac, alive = towers.update(r.tower_hp, now)
             standing = tuple(alive)
             pol.own_fix(r)
+            renamed = namer.update(r.t_sec, r.units) if namer is not None else []
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
             bt = barrel_threat(bw, opp, r.t_sec, img, r.units)
             pol.lead(r)
@@ -681,7 +693,7 @@ def run_offline(a) -> int:
             if d.get("why") == "reserve":
                 print(f"{f.name} t={r.t_sec:.1f} el={r.elixir} RESERVE blocked")
             log.write(json.dumps({"frame": f.name, "reads": _jsonable(r), "tower_frac": frac, "decision": d,
-                                  "opp_cycle": opp.cycle.state()}) + "\n")
+                                  "opp_cycle": opp.cycle.state(), **({"renamed": renamed} if renamed else {})}) + "\n")
             if d["play"]:
                 pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))   # offline: assume it took
             print(f"{f.name} t={r.t_sec} el={r.elixir} hand={r.hand} p={d['p_gate']:.2f} -> "
@@ -700,6 +712,7 @@ def run_live(a) -> int:
     from .spells import SpellInference
     perc, pol, opp, spells = Perception(XBOW30_BAB), LivePolicy(a.ckpt, tau=a.tau), LiveOppElixir(), SpellInference()
     pol.lead_s = a.lead_s
+    namer = make_namer(a, perc)
     pol.log_guard = a.log_guard
     pol.threat_guard, pol.siege_reserve, pol.reserve = a.threat_guard, a.siege_reserve, a.reserve
     pol.wincon_guard = a.wincon_guard
@@ -724,7 +737,7 @@ def run_live(a) -> int:
             from .scrcpy_link import find_adb
             fg = ForegroundWatch(find_adb()).start()
             from .barrel import BarrelWatch
-            bw = BarrelWatch() if a.barrel_watch else None
+            bw = BarrelWatch(launch_rule=a.barrel_launch) if a.barrel_watch else None
             if not fg.official():
                 print(f"foreground app is {fg.pkg!r}, not {OFFICIAL_PKG}: no taps until the official app is in front",
                       flush=True)
@@ -732,7 +745,9 @@ def run_live(a) -> int:
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
             standing = (True,) * 6          # the last tracker's alive flags: the unit reader masks only standing towers
             next_nav, idle_since, warned = 0.0, time.monotonic(), False
-            from .menus import BATTLE_TAP, CLOSE_TAP, GIFT_TAP, NAUGHTY_TAP, NICE_TAP, STAY_TAP, ok_button, screen
+            from .menus import (BATTLE_TAP, CHEST_MAX_TAPS, CHEST_TAP, CLOSE_TAP, GIFT_TAP, NAUGHTY_TAP, NICE_TAP,
+                                STAY_TAP, frozen_result, ok_button, screen)
+            chest_taps = 0
             gift_tapped = False
             print("auto-queue: OK on the result screen, Battle on the menu" if a.auto_queue
                   else "waiting for a match (start it on the phone) ...", flush=True)
@@ -746,6 +761,8 @@ def run_live(a) -> int:
                 if fr is None:
                     continue
                 r = perc.read(fr.image, standing=standing)
+                if r.in_battle and frozen_result(fr.image, r.elixir):
+                    r.in_battle = False
                 if not r.in_battle and a.auto_queue and now >= next_nav and fg.official():
                     scr = screen(fr.image)
                     more = not a.matches or matches + int(in_match) < a.matches
@@ -757,6 +774,9 @@ def run_live(a) -> int:
                                                                     else NICE_TAP), 2.0
                     elif scr in ("gift_close", "gift_add"):     # Close / "Add to tree" (same spot)
                         act, tap, wait = ("Close" if scr == "gift_close" else "Add to tree"), CLOSE_TAP, 1.5
+                    elif scr == "chest" and chest_taps < CHEST_MAX_TAPS:   # free reward after a win: roll, open, dismiss
+                        act, tap, wait = "open", CHEST_TAP, 1.2
+                        chest_taps += 1
                     elif scr == "result" and not gift_tapped and a.gift_pick != "skip":   # pick the gift first
                         act, tap, wait = "gift box", GIFT_TAP, 1.0
                         gift_tapped = True
@@ -795,12 +815,14 @@ def run_live(a) -> int:
                     continue
                 last_battle = idle_since = now
                 if not in_match:
-                    gift_tapped = False
+                    gift_tapped, chest_taps = False, 0
                     in_match, towers = True, TowerTracker(my_king_max=MY_KING_FULL)
                     pol.new_match()
                     if bw is not None:
                         bw.reset()
                     opp.reset()
+                    if namer is not None:
+                        namer.reset()
                     spells.reset()
                     clock.reset()
                     perc._last_cards = None
@@ -817,6 +839,7 @@ def run_live(a) -> int:
                 frac, alive = towers.update(r.tower_hp, now)
                 standing = tuple(alive)
                 pol.own_fix(r)
+                renamed = namer.update(r.t_sec, r.units) if namer is not None else []
                 oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
                 sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
                 bt = barrel_threat(bw, opp, r.t_sec, fr.image, r.units)
@@ -826,6 +849,8 @@ def run_live(a) -> int:
                 rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                        "decision": d, "opp_cycle": opp.cycle.state(),
                        "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
+                if renamed:
+                    rec["renamed"] = renamed                         # [read name, name used]
                 if d["play"] and not a.dry_run and not fg.official():
                     rec["foreground_block"] = fg.pkg                 # decided, never tapped: not the official app
                     pol._pending = []
@@ -896,13 +921,17 @@ def main(argv=None) -> int:
     ap.add_argument("--no-log-guard", dest="log_guard", action="store_false",
                     help="let the model play The Log with no enemy ground unit in its path")
     ap.add_argument("--auto-queue", action="store_true",
-                    help="tap OK on the result screen and Battle on the main menu (official app only) between matches")
+                    help="tap OK on the result screen, open reward chests and tap Battle on the main menu (official app "
+                         "only) between matches")
     ap.add_argument("--cr-tag", default=None,
                     help="player tag: pull the official battle log after each match (key: ~/.config/clashai/cr_api_key)")
     ap.add_argument("--gift-pick", choices=("naughty", "nice", "skip"), default="naughty",
                     help="Gift Tokens 'Naughty or Nice?' after a match (operator's choice 2026-12-21: naughty)")
     ap.add_argument("--no-barrel-watch", dest="barrel_watch", action="store_false",
                     help="do not run the Goblin Barrel in-flight detector (models/flight/barrel_v1)")
+    ap.add_argument("--no-barrel-launch", dest="barrel_launch", action="store_false",
+                    help="old barrel threshold (0.65, 0.5 once their Goblin Barrel is seen) instead of the launch rule: "
+                         "weak sightings count only after one leaving the enemy King tower (barrel.py LAUNCH_*)")
     ap.add_argument("--no-wincon-guard", dest="wincon_guard", action="store_false",
                     help="do not force an early Tesla / answer at an approaching Balloon, Hog, Giant, ...")
     ap.add_argument("--no-threat-guard", dest="threat_guard", action="store_false",
@@ -911,6 +940,9 @@ def main(argv=None) -> int:
                     help="do not keep 4 elixir back once the opponent has shown a siege card")
     ap.add_argument("--reserve", type=float, default=0.0,
                     help="elixir to keep back on every non-defensive play from the start (0 = off)")
+    ap.add_argument("--name-fix", action="store_true",
+                    help="name enemy units from their whole track and the opponent's cards seen so far, not one read "
+                         "(pipeline.live.names; not played live yet)")
     ap.add_argument("--no-coast", dest="coast", action="store_false",
                     help="do not hold an enemy detection through one missed read")
     ap.add_argument("--save-frames", type=Path, default=None, help="also save phone frames (JPEG) here, for labelling")

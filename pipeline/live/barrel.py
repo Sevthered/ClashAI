@@ -46,6 +46,12 @@ LAUNCH_Y_MAX, LOG_AFTER_LAUNCH_S, PENDING_S = 240.0, 0.4, 2.0
 # ... but that also missed the one real auto25 barrel (scored 0.5-0.67 mid-flight): the agent sets min_pair to THR
 # once the opponent's Goblin Barrel has been seen (agent.barrel_threat), PAIR_MIN_SCORE before.
 PAIR_MIN_SCORE = 0.65
+# Launch rule (``launch_rule``; the live default by owner decision, 2026-12-22): THR is enough only when a barrel was sighted leaving the enemy
+# King tower (frame y <= LAUNCH_NEAR_Y, within LAUNCH_NEAR_DX px of the king) in the last LAUNCH_S; PAIR_MIN_SCORE
+# otherwise, whatever the opponent has shown. auto24-27, 27 matches, confirmations checked by eye: 15 of 15 real barrels and
+# 5 false alarms, against 13 and 10 (research/2026-12-22-barrel-launch-rule). LAUNCH_NEAR_Y 240 gives 14 and 5; 250 was
+# picked on the one barrel that missed.
+LAUNCH_NEAR_Y, LAUNCH_NEAR_DX, LAUNCH_S = 250.0, 120.0, 1.6
 DONE_S = 4.0                             # one answer per barrel; a new barrel needs this long after
 
 
@@ -65,6 +71,7 @@ class BarrelWatch:
     answered_t: Optional[float] = None
     pending: Optional[BarrelThreat] = None        # confirmed, not answered yet
     min_pair: float = PAIR_MIN_SCORE              # both detections of a confirming pair score at least this
+    launch_rule: bool = False
     _model: object = None
 
     def reset(self) -> None:
@@ -88,6 +95,11 @@ class BarrelWatch:
 
     def update_dets(self, t: float, found: list) -> Optional[BarrelThreat]:
         """``found``: [(frame px np.array, score)] on this read -> a confirmed, unanswered barrel's target, or None."""
+        need = self.min_pair                             # before self.dets is cut to PAIR_S: LAUNCH_S looks further back
+        if self.launch_rule:
+            near = any(q[1] <= LAUNCH_NEAR_Y and abs(q[0] - KING_PX[0]) <= LAUNCH_NEAR_DX and t - t1 <= LAUNCH_S
+                       for t1, q, _ in self.dets)
+            need = THR if near else PAIR_MIN_SCORE
         self.seen = [x for x in self.seen if t - x[0] <= STATIC_S]
         static = [p for p, _ in found
                   if sum(1 for t0, q in self.seen if t0 < t and np.linalg.norm(p - q) <= STATIC_R) >= STATIC_N]
@@ -97,11 +109,11 @@ class BarrelWatch:
                      and not any(np.linalg.norm(d[1] - q) <= STATIC_R for q in static)]   # its first sightings too
         best = None
         for p, s in found:
-            if p[1] < MIN_Y or s < self.min_pair:
+            if p[1] < MIN_Y or s < need:
                 continue
             for t0, q, s0 in self.dets:
                 dy, dx = p[1] - q[1], abs(p[0] - q[0])
-                if t0 >= t or s0 < self.min_pair or dy < MIN_DROP_PX or dx > MAX_DX_PER_DY * dy + 40:
+                if t0 >= t or s0 < need or dy < MIN_DROP_PX or dx > MAX_DX_PER_DY * dy + 40:
                     continue
                 name, _, tx = MY_TOWERS[0] if p[0] < KING_PX[0] else MY_TOWERS[1]
                 launch = [t1 for t1, q1, _ in self.dets if q1[1] <= LAUNCH_Y_MAX and t1 <= t0]

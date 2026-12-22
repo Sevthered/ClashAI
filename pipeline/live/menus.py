@@ -4,7 +4,9 @@ Screens are told apart by two colour patches measured on 2026-12-21 frames (frac
   * Battle button, box (270, 975)-(450, 1035): solid yellow (255, 187, 0) -> 0.56 on the main menu, ~0 in a battle
     and on the result screen.
   * OK button, box (320, 1150)-(400, 1185): blue (78, 175, 255) -> 0.56 on the result screen, 0 elsewhere.
-Anything else (matchmaking, loading, a reward popup, another app) is 'other': no tap. The Battle button starts
+The reward chests after a win (2026-12-22) are told by their pale-yellow stars, mirrored about the centre column, on a
+backdrop whose left and right edges match: 96% of the frames while one was up, 0 of 15,938 other frames (auto23-26).
+Anything else (matchmaking, loading, another popup, another app) is 'other': no tap. The Battle button starts
 whatever mode the operator selected on the menu.
 """
 from __future__ import annotations
@@ -28,6 +30,12 @@ NAUGHTY_BOX, NICE_BOX = (110, 1000, 330, 1080), (390, 1000, 610, 1080)
 NAUGHTY_TAP, NICE_TAP = (220 / 720, 1043 / 1280), (500 / 720, 1043 / 1280)
 CLOSE_BOX, CLOSE_TAP = (260, 1050, 460, 1110), (360 / 720, 1078 / 1280)
 # After a pick that earned tokens the same spot holds a yellow "Add to tree" (255, 191, 88) instead of Close.
+
+# Reward chest: 4 taps to roll the stars, one to open, one per reward shown. The tap point is empty on the chest and
+# reward screens and also on the main menu and the result screen, in case the screen changes under the tap.
+STAR_BOX, STAR_AREA, STAR_MIRROR, EDGE_MAX = (230, 170, 491, 430), (600, 9000), 0.7, 12.0
+CHEST_TAP = (360 / 720, 1130 / 1280)
+CHEST_MAX_TAPS = 40                                     # two chests take ~14: past this something else is wrong
 
 
 def _frac(img: np.ndarray, box, test) -> float:
@@ -77,14 +85,39 @@ def _red(p):
     return (p[:, 0] > 210) & (p[:, 1] < 120) & (p[:, 2] < 130)
 
 
+def chest_screen(img: np.ndarray) -> bool:
+    """A reward chest, or the reward it gave, is waiting for a tap."""
+    x0, y0, x1, y1 = STAR_BOX
+    p = img[y0:y1, x0:x1].astype(np.int32)
+    star = ((p[..., 0] > 240) & (p[..., 1] > 215) & (p[..., 2] > 90) & (p[..., 2] < 225)
+            & (p[..., 0] - p[..., 2] > 25))
+    if not STAR_AREA[0] <= star.sum() <= STAR_AREA[1]:
+        return False
+    flip = star[:, ::-1]
+    if (star & flip).sum() / (star | flip).sum() < STAR_MIRROR:
+        return False
+    left = img[60:1270:10, 4:16].astype(np.float32).mean(axis=1)
+    right = img[60:1270:10, 704:716].astype(np.float32).mean(axis=1)
+    return float(np.abs(left - right).mean()) <= EDGE_MAX
+
+
+def frozen_result(img: np.ndarray, elixir) -> bool:
+    """The result screen, although the timer reads: a match that ends in the last seconds of overtime leaves its red
+    clock lit behind it (auto27 match 4: 40 reads "in battle", a card tap reopened the gift panel, OK never came). OK
+    button and no elixir: those 40 of the 9,954 in-battle reads of auto24-27, no others."""
+    return elixir is None and ok_button(img) is not None
+
+
 def screen(img: np.ndarray) -> str:
-    """'leave_popup' | 'gift_pick' | 'result' | 'gift_close' | 'gift_add' | 'menu' | 'other' (720x1280 RGB)."""
+    """'leave_popup' | 'gift_pick' | 'chest' | 'result' | 'gift_close' | 'gift_add' | 'menu' | 'other' (720x1280 RGB)."""
     if img.shape[0] != 1280 or img.shape[1] != 720:
         return "other"
     if _frac(img, STAY_BOX, _green) >= MIN_FRAC and _frac(img, LEAVE_BOX, _red) >= MIN_FRAC:
         return "leave_popup"
     if _frac(img, NAUGHTY_BOX, _red) >= MIN_FRAC and _frac(img, NICE_BOX, _green) >= MIN_FRAC:
         return "gift_pick"
+    if chest_screen(img):
+        return "chest"
     if ok_button(img) is not None:
         return "result"
     if _frac(img, CLOSE_BOX, _blue) >= 0.6:

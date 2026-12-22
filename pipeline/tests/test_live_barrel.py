@@ -107,3 +107,25 @@ def test_a_seen_goblin_barrel_makes_the_watch_sensitive():
     opp = SimpleNamespace(cycle=SimpleNamespace(state=lambda: {"complete": False, "deck": ["goblin_barrel"]}))
     barrel_threat(w, opp, 1.0, None, [])
     assert w.min_pair == THR
+
+
+def _feed(w, seq):
+    import numpy as np
+    return [w.update_dets(t, [(np.array([x, y], float), s)]) for t, x, y, s in seq]
+
+
+def test_launch_rule_takes_a_weak_barrel_that_left_the_king():
+    # auto27 match 3: missed live by 0.03 (pair 0.62 / 0.71, strict 0.65)
+    seq = [(0.0, 336, 148, 0.57), (0.5, 304, 148, 0.59), (1.0, 272, 212, 0.62), (1.5, 272, 308, 0.71)]
+    from pipeline.live.barrel import BarrelWatch
+    assert _feed(BarrelWatch(), seq)[-1] is None
+    th = _feed(BarrelWatch(launch_rule=True), seq)[-1]
+    assert th is not None and th.tower == "L"
+
+
+def test_launch_rule_ignores_a_weak_pair_that_never_left_the_king():
+    # auto27 match 1: a Skeleton Army spawning at the bridge, after their barrel had been seen (threshold 0.5)
+    from pipeline.live.barrel import THR, BarrelWatch
+    seq = [(0.0, 464, 468, 0.71), (0.5, 464, 500, 0.57)]
+    assert _feed(BarrelWatch(min_pair=THR), seq)[-1] is not None
+    assert _feed(BarrelWatch(min_pair=THR, launch_rule=True), seq)[-1] is None
