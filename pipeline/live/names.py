@@ -1,4 +1,4 @@
-"""Better names for enemy detections (opt-in: agent ``--name-fix``).
+"""Better names for enemy detections (on by default; agent ``--no-name-fix`` = off).
 
 The unit detector scores ~110 unit names at every spot and the reader keeps the top one of each read, so a Skeleton
 is a "bat" on one read and a "guard" on the next. An opponent has 8 cards, about 6-10 unit names. ``EnemyNamer`` picks

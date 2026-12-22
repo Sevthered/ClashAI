@@ -1,6 +1,6 @@
 # Enemy unit names (2026-12-22)
 
-Shipped as `pipeline/live/names.py`, off by default (agent `--name-fix`). Truth: official opponent decks (battle log);
+Shipped as `pipeline/live/names.py`, on by default since 2026-12-22 evening (agent `--no-name-fix` = off). Truth: official opponent decks (battle log);
 the right name of a detection = the unit of that deck that fits its whole track best. Run with `PYTHONPATH=.`.
 
 1. `cache_scores.py OUT RUN[:FIRST-LAST]`: the detector's score for every name at each enemy detection.

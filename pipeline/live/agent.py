@@ -633,7 +633,7 @@ def barrel_threat(bw, opp, t: float, image, units):
 
 
 def make_namer(a, perc):
-    """The enemy namer (``--name-fix``, pipeline.live.names), or None."""
+    """The enemy namer (pipeline.live.names), or None with ``--no-name-fix``."""
     if not a.name_fix:
         return None
     from .names import EnemyNamer
@@ -940,9 +940,9 @@ def main(argv=None) -> int:
                     help="do not keep 4 elixir back once the opponent has shown a siege card")
     ap.add_argument("--reserve", type=float, default=0.0,
                     help="elixir to keep back on every non-defensive play from the start (0 = off)")
-    ap.add_argument("--name-fix", action="store_true",
-                    help="name enemy units from their whole track and the opponent's cards seen so far, not one read "
-                         "(pipeline.live.names; not played live yet)")
+    ap.add_argument("--no-name-fix", dest="name_fix", action="store_false",
+                    help="name enemy units from one read, not from their whole track and the opponent's cards seen so far "
+                         "(pipeline.live.names; on by default since 2026-12-22, owner)")
     ap.add_argument("--no-coast", dest="coast", action="store_false",
                     help="do not hold an enemy detection through one missed read")
     ap.add_argument("--save-frames", type=Path, default=None, help="also save phone frames (JPEG) here, for labelling")
