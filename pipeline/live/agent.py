@@ -882,11 +882,12 @@ def run_live(a) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--ckpt", type=Path, default=Path("models/gen_ft_gen_d256x6_e12_s0_s0.pt"),
-                    help="live policy: X-Bow 3.0 fine-tune of the d256x6 generalist (sim panel 2026-12-21: 72%% at tau 0.65 vs 62.5%% for d256x4 at 0.65, 200 paired seeds; level or better under every noise arm)")
+    ap.add_argument("--ckpt", type=Path, default=Path("models/gen_sweep_d256x4_s0.pt"),
+                    help="live policy: the d256x4 generalist (owner, 2026-12-22). The X-Bow fine-tune "
+                         "gen_ft_gen_d256x6_e12_s0_s0.pt ties it under realistic reader noise in the sim and spends more "
+                         "at low elixir on recorded live states")
     ap.add_argument("--tau", type=float, default=0.65,
-                    help="gate threshold for the default --ckpt: clean sim 0.5 vs 0.65 +3 ±7.7 (not separable); under "
-                         "reader noise 0.65 wins (junk +13.5 ±8.1, all-live +9.5 ±5.5; 200 paired seeds, 2026-12-21)")
+                    help="gate threshold (0.65: the setting d256x4 played live up to auto24)")
     ap.add_argument("--decide-every", type=float, default=0.5)
     ap.add_argument("--confirm-s", type=float, default=1.2)
     ap.add_argument("--end-after-s", type=float, default=8.0)
