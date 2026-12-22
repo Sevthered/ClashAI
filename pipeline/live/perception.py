@@ -57,6 +57,13 @@ JUMPS_RIVER = frozenset({"dark_prince", "hog", "hog_rider", "prince", "ram_rider
 CAN_LAND_ON_TOWERS = frozenset({"bomb", "phoenix_egg"})
 
 OFFSET_CONF = 0.4                           # unit_detector: cells at or above this move to their foot
+# Barrel goblins standing at my princess towers mostly score under OFFSET_CONF (tower art and level tags cover them):
+# enemy goblin cells within GOBLIN_NEAR_R tiles of either tower's centre pass at GOBLIN_NEAR_CONF instead, and enemy
+# goblins are not blocked on my princess tiles (their feet often read inside the footprint). Frames with a goblin read,
+# goblins standing there: 20% before, 29% with the threshold alone, 54% with both; false goblins on 5 of 1589
+# other reads, never two running (auto23-25 frames 2026-12-22, research/2026-12-22-goblin-mask).
+GOBLIN_NEAR_CONF, GOBLIN_NEAR_R = 0.2, 3.0
+MY_PRINCESS_XY = ((3.5, 25.5), (14.5, 25.5))   # tiles from the top-left: centres of TOWER_TILES[1] and [2]
 MERGE_RADIUS = 0.6                          # tiles: greedy NMS on feet
 DUP_R = 0.6                                 # tiles: a same-name mine/enemy pair this close is one body
 RENAME_FLOOR = 0.05
@@ -332,11 +339,24 @@ class Perception:
         for (x0, y0, x1, y1), up in zip(TOWER_TILES, standing):
             if up:
                 m[self._blocked_t, ROWS - 1 - y1:ROWS - y0, x0:x1 + 1] = True
+        if "goblin" in self.units:                       # barrel goblins at my princess towers: see GOBLIN_NEAR_CONF
+            for x0, y0, x1, y1 in TOWER_TILES[1:3]:
+                m[2 * self.units.index("goblin") + 1, ROWS - 1 - y1:ROWS - y0, x0:x1 + 1] = False
         water = np.zeros((ROWS, COLS), bool)
         for y in RIVER_ROWS:
             water[ROWS - 1 - y] = [x not in BRIDGE_COLS for x in range(COLS)]
         m |= self._blocked_r[:, None, None] & water
         return m
+
+    def _min_conf(self, probs: np.ndarray, sub: int) -> np.ndarray:
+        """[C, rows, cols]: the score each cell needs (OFFSET_CONF; enemy goblins at my princess towers less)."""
+        need = np.full(probs.shape, OFFSET_CONF, np.float32)
+        if "goblin" in self.units:
+            r, c = np.indices(probs.shape[1:])
+            near = np.any([np.hypot((c + 0.5) / sub - x, (r + 0.5) / sub - y) <= GOBLIN_NEAR_R
+                           for x, y in MY_PRINCESS_XY], axis=0)
+            need[2 * self.units.index("goblin") + 1][near] = GOBLIN_NEAR_CONF
+        return need
 
     def read_units(self, ref: np.ndarray, standing: Sequence[bool] = (True,) * 6) -> list[Detection]:
         view = np.ascontiguousarray(crop(ref, UNIT_VIEW_BOX)[None])
@@ -357,7 +377,7 @@ class Perception:
             bs = side[best, r, c]
             named[best, r, c] = np.where(bs >= RENAME_FLOOR, np.maximum(bs, side.max(axis=0)), bs)
             probs[0::2] = named
-        ch, rows, cols = np.nonzero(probs >= OFFSET_CONF)
+        ch, rows, cols = np.nonzero(probs >= self._min_conf(probs, sub))
         scores = probs[ch, rows, cols]
         groups = self._groups[ch]
         feet = (np.stack([rows, cols], 1) + offsets[:, rows, cols].T.astype(np.float64)) / sub
