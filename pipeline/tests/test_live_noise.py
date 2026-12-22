@@ -246,3 +246,56 @@ def test_coast_raises_effective_recall_like_live():
     assert abs(vis[0] - 0.75) < 0.015
     # a miss is held iff the two reads before it were real reads: 0.75 + 0.25 * 0.75 * 0.75 (approx, chain effects)
     assert vis[1] > 0.85
+
+
+# ---- calibrated keys (persist / crowd / name), 2026-12-22 --------------------------------------------------------
+def _alone(cls=30):
+    return _dc_replace(_board(0, 0), units=(_enemy(cls, 0.5, 0.4),))
+
+
+def test_parse_calibrated_keys():
+    from pipeline.live_noise import CALIBRATED
+    n = parse_live_noise(CALIBRATED)
+    assert (n.recall, n.persist, n.name, n.crowd, n.side) == (0.61, 0.3, 0.2, True, "enemy")
+    for bad in ("persist=1.2", "name=-0.1", "crowd=1"):
+        with pytest.raises(ValueError):
+            parse_live_noise(bad)
+
+
+def test_persist_keeps_the_rate_and_makes_misses_stick():
+    rng, n = np.random.default_rng(1), parse_live_noise("recall=0.65,persist=0.22")
+    miss = np.array([not apply_live_noise(_at(_alone(), 0.5 * i), rng, n).units for i in range(20000)])
+    assert abs(miss.mean() - 0.35) < 0.015
+    assert abs(miss[1:][miss[:-1]].mean() - (0.35 + 0.65 * 0.22)) < 0.02
+    assert abs(miss[1:][~miss[:-1]].mean() - 0.35 * 0.78) < 0.02
+
+
+def test_name_rate_never_the_true_class_and_sticky():
+    rng, n = np.random.default_rng(2), parse_live_noise("name=0.25,persist=0.5")
+    true = vocab.unit_id("bats")                                   # itself in the wrong-name table
+    cls = np.array([apply_live_noise(_at(_alone(true), 0.5 * i), rng, n).units[0].cls for i in range(12000)])
+    wrong = cls != true
+    assert abs(wrong.mean() - 0.25) < 0.02
+    both = wrong[1:] & wrong[:-1]
+    assert (cls[1:][both] == cls[:-1][both]).all()                 # a name that sticks is the same wrong name
+
+
+def test_crowd_reads_groups_less():
+    one, pack = _alone(), _dc_replace(_board(0, 0), units=tuple(_enemy(30, 0.5 + i / 180, 0.4) for i in range(8)))
+    seen = {}
+    for k, b in (("one", one), ("pack", pack)):
+        rng, n = np.random.default_rng(3), parse_live_noise("recall=0.65,crowd")
+        seen[k] = np.mean([len(apply_live_noise(_at(b, 0.5 * i), rng, n).units) / len(b.units) for i in range(5000)])
+    assert abs(seen["one"] - 0.65 * 1.125) < 0.02 and abs(seen["pack"] - 0.65 * 0.644) < 0.02
+
+
+def test_calibrated_spec_leaves_my_units_and_forks_alone():
+    from pipeline.live_noise import CALIBRATED
+    n, rng, bs = parse_live_noise(CALIBRATED), np.random.default_rng(4), _board()
+    for i in range(300):
+        v = apply_live_noise(_at(bs, 0.5 * i), rng, n)
+        assert [(u.cls, u.x, u.y) for u in v.units[:3]] == [(u.cls, u.x, u.y) for u in bs.units[:3]]
+    fork = copy.deepcopy(n)
+    before = copy.deepcopy(n._rd["after"])
+    apply_live_noise(_at(bs, 1000.0), rng, fork)
+    assert n._rd["after"] == before
