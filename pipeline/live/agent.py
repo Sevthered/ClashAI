@@ -621,18 +621,15 @@ def _jsonable(r) -> dict:
 
 
 def barrel_threat(bw, opp, t: float, image, units):
-    """A Goblin / Skeleton Barrel to answer, or None. Not looked for once the opponent's 8 cards are known and the
-    barrel is not one of them (auto24/25: 11 of 13 barrel Logs were false alarms, 9 of them against a complete deck
-    without a Goblin Barrel)."""
+    """A Goblin / Skeleton Barrel to answer, or None. Looked for all match, whatever the tracked deck says: against the
+    battle log no "complete" deck was fully right (33 of auto23/24, mean 4.5 of 8 cards) and 6 of 15 Goblin Barrel
+    opponents were complete without it, so a deck gate would stop answering real barrels (2026-12-22)."""
     if bw is None:
         return None
-    cyc = opp.cycle.state()
-    may = lambda card: not cyc.get("complete") or card in (cyc.get("deck") or [])
     from .barrel import PAIR_MIN_SCORE, THR
     if hasattr(bw, "min_pair"):                  # strict until their Goblin Barrel is seen, then sensitive
-        bw.min_pair = THR if "goblin_barrel" in (cyc.get("deck") or []) else PAIR_MIN_SCORE
-    return ((bw.update(t, image) if may("goblin_barrel") else None)
-            or (bw.skeleton_barrel(t, units) if may("skeleton_barrel") else None))
+        bw.min_pair = THR if "goblin_barrel" in (opp.cycle.state().get("deck") or []) else PAIR_MIN_SCORE
+    return bw.update(t, image) or bw.skeleton_barrel(t, units)
 
 
 def run_offline(a) -> int:

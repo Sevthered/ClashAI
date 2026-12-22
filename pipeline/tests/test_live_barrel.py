@@ -71,26 +71,19 @@ def test_no_launch_sighting_casts_at_confirmation():
     assert th is not None and th.cast_at == 38.0
 
 
-def test_no_barrel_watch_against_a_complete_deck_without_barrels():
+def test_barrels_are_answered_whatever_the_tracked_deck_says():
+    """Tracked "complete" decks are often wrong (battle log 2026-12-22): they must not switch the watch off."""
     from types import SimpleNamespace
     from pipeline.live.agent import barrel_threat
 
-    class W:
-        calls = 0
+    def watch(goblin, skeleton):
+        return SimpleNamespace(update=lambda t, img: goblin, skeleton_barrel=lambda t, units: skeleton)
 
-        def update(self, t, img):
-            W.calls += 1
-            return "threat"
-
-        def skeleton_barrel(self, t, units):
-            return None
-
-    opp = SimpleNamespace(cycle=SimpleNamespace(state=lambda: {"complete": True, "deck": ["knight"] * 8}))
-    assert barrel_threat(W(), opp, 1.0, None, []) is None and W.calls == 0
-    opp = SimpleNamespace(cycle=SimpleNamespace(state=lambda: {"complete": False, "deck": ["knight"]}))
-    assert barrel_threat(W(), opp, 1.0, None, []) == "threat"
-    opp = SimpleNamespace(cycle=SimpleNamespace(state=lambda: {"complete": True, "deck": ["goblin_barrel"] + ["k"] * 7}))
-    assert barrel_threat(W(), opp, 1.0, None, []) == "threat"
+    for complete, deck in ((True, ["knight"] * 8), (False, ["knight"]), (True, ["goblin_barrel"] + ["k"] * 7)):
+        opp = SimpleNamespace(cycle=SimpleNamespace(state=lambda c=complete, d=deck: {"complete": c, "deck": d}))
+        assert barrel_threat(watch("goblin", None), opp, 1.0, None, []) == "goblin"
+        assert barrel_threat(watch(None, "skeleton"), opp, 1.0, None, []) == "skeleton"
+        assert barrel_threat(watch(None, None), opp, 1.0, None, []) is None
 
 
 def test_a_weak_pair_does_not_confirm():
