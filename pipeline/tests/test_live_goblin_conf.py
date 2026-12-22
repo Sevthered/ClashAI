@@ -1,4 +1,4 @@
-"""Enemy goblins at my princess towers pass at a lower score; everything else keeps OFFSET_CONF."""
+"""Unit reader at the princess towers: weak enemy goblins at mine are read, the archer drawn on theirs is not."""
 import numpy as np
 import pytest
 
@@ -50,3 +50,22 @@ def test_other_detections_stay_dropped(perc, monkeypatch, unit, side, x, y, scor
 
 def test_strong_goblin_elsewhere_still_read(perc, monkeypatch):
     assert read_with(perc, monkeypatch, "goblin", 1, 9, 18, 0.5) == [("goblin", 1)]
+
+
+GONE_L = (True, True, True, True, False, True)
+
+
+@pytest.mark.parametrize("unit", ["princess", "skeleton", "wizard", "bat"])
+@pytest.mark.parametrize("x", [3, 14])
+def test_archer_on_a_standing_enemy_tower_is_no_unit(perc, monkeypatch, unit, x):
+    assert read_with(perc, monkeypatch, unit, 1, x, 4, 0.9) == []
+
+
+@pytest.mark.parametrize("x,y,standing", [
+    (3, 4, GONE_L),                  # that tower is down: a unit there is real
+    (3, 3, (True,) * 6),             # a tile further back, behind the tower
+    (1, 4, (True,) * 6), (5, 4, (True,) * 6),
+    (12, 4, (True,) * 6),            # between king and princess
+])
+def test_enemy_units_around_the_tower_are_still_read(perc, monkeypatch, x, y, standing):
+    assert read_with(perc, monkeypatch, "princess", 1, x, y, 0.9, standing) == [("princess", 1)]

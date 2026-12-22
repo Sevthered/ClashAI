@@ -64,6 +64,11 @@ OFFSET_CONF = 0.4                           # unit_detector: cells at or above t
 # other reads, never two running (auto23-25 frames 2026-12-22, research/2026-12-22-goblin-mask).
 GOBLIN_NEAR_CONF, GOBLIN_NEAR_R = 0.2, 3.0
 MY_PRINCESS_XY = ((3.5, 25.5), (14.5, 25.5))   # tiles from the top-left: centres of TOWER_TILES[1] and [2]
+# The archer drawn on a standing enemy princess tower reads as a unit on many tower skins (princess, skeleton, wizard,
+# little_prince ...), its foot just behind the footprint: a ghost enemy for most of a match. No unit is taken with its
+# foot in this box (|x - tower| < GHOST_DX tiles, y in GHOST_Y from the top) while that tower stands. Against the enemy
+# level badges of auto24/25: about 550 ghosts and no real enemy inside (2026-12-22, research/2026-12-22-tower-ghost).
+GHOST_DX, GHOST_Y, ENEMY_PRINCESS_X = 0.9, (4.0, 5.05), (3.5, 14.5)
 MERGE_RADIUS = 0.6                          # tiles: greedy NMS on feet
 DUP_R = 0.6                                 # tiles: a same-name mine/enemy pair this close is one body
 RENAME_FLOOR = 0.05
@@ -358,6 +363,12 @@ class Perception:
             need[2 * self.units.index("goblin") + 1][near] = GOBLIN_NEAR_CONF
         return need
 
+    @staticmethod
+    def _tower_ghost(x: float, y: float, standing: Sequence[bool]) -> bool:
+        """Is a foot at tile (x, y) from the top-left the archer of a standing enemy princess tower? (GHOST_DX)"""
+        return GHOST_Y[0] <= y < GHOST_Y[1] and any(up and abs(x - tx) < GHOST_DX
+                                                    for tx, up in zip(ENEMY_PRINCESS_X, standing[4:6]))
+
     def read_units(self, ref: np.ndarray, standing: Sequence[bool] = (True,) * 6) -> list[Detection]:
         view = np.ascontiguousarray(crop(ref, UNIT_VIEW_BOX)[None])
         probs, offsets = self.units_m.run(None, {self.units_m.get_inputs()[0].name: view})
@@ -391,7 +402,7 @@ class Perception:
             foot = feet[k]
             tr = int(np.clip(np.floor(foot[0]), 0, ROWS - 1))
             tc = int(np.clip(np.floor(foot[1]), 0, COLS - 1))
-            if blocked[int(ch[k]), tr, tc]:
+            if blocked[int(ch[k]), tr, tc] or self._tower_ghost(float(foot[1]), float(foot[0]), standing):
                 continue
             if any(np.hypot(*(foot - o)) < MERGE_RADIUS for o in kept):
                 continue
