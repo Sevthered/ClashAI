@@ -182,7 +182,7 @@ class _Rows:
 
 def build_replay(rec: dict, deck: Deck, rows: _Rows, rep_index: int, *, wait_stride: int = 40,
                  play_window: int = 20, val_pct: int = 15, stats: Optional[dict] = None,
-                 shift_ticks: int = 0, feature_version: int = 1) -> None:
+                 shift_ticks: int = 0, feature_version: int = 1, body_names: bool = False) -> None:
     """
     compact frame ~shift_ticks before the play (``_shift_frame``) with the hand/next of that pre-act snapshot
     (my plays at tick >= t0 not yet made), past plays strictly before that tick, row ``tick`` = that frame's; a row whose card is not in that hand
@@ -229,7 +229,8 @@ def build_replay(rec: dict, deck: Deck, rows: _Rows, rep_index: int, *, wait_str
                     obs = dict(fr)
                     obs["players"] = [{"side": side, "hand": hand, "next": nxt_card}]
                     bs = from_engine(obs, side, deck, engine_deck=engine_deck,
-                                     unmapped=st.setdefault("unmapped", set()), feature_version=feature_version)
+                                     unmapped=st.setdefault("unmapped", set()), feature_version=feature_version,
+                                     body_names=body_names)
                     drop = ("shift_no_hand" if len(hand) != 4 else
                             "shift_drop_combo" if deck.card_ids[slot] not in bs.my_hand else None)
                 if drop:
@@ -241,7 +242,8 @@ def build_replay(rec: dict, deck: Deck, rows: _Rows, rep_index: int, *, wait_str
             else:
                 t0 = int(pf["tick"])
                 bs = from_engine(_as_compact(pf), side, deck, engine_deck=engine_deck,
-                                 unmapped=st.setdefault("unmapped", set()), feature_version=feature_version)
+                                 unmapped=st.setdefault("unmapped", set()), feature_version=feature_version,
+                                 body_names=body_names)
             rows.add(bs, slot=slot, xy=xy, gate=1, wait_slot=slot, wait_dt=0.0, tick=t0,
                      rep=rep_index, side=side, split=split, past=_past(done, t0), crowns=crowns)
             done.append((int(e["tick"]), slot, xy[0], xy[1]))
@@ -274,7 +276,8 @@ def build_replay(rec: dict, deck: Deck, rows: _Rows, rep_index: int, *, wait_str
                 continue
             obs = dict(fr)
             obs["players"] = [{"side": side, "hand": hand, "next": nxt_card}]
-            bs = from_engine(obs, side, deck, engine_deck=engine_deck, unmapped=st.setdefault("unmapped", set()), feature_version=feature_version)
+            bs = from_engine(obs, side, deck, engine_deck=engine_deck, unmapped=st.setdefault("unmapped", set()), feature_version=feature_version,
+                             body_names=body_names)
             wslot = crawl_slot(deck, nxt["card"])
             rows.add(bs, slot=-1, xy=(-1.0, -1.0), gate=0, wait_slot=wslot,
                      wait_dt=(int(nxt["tick"]) - t) * 0.05, tick=t, rep=rep_index, side=side, split=split,

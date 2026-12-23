@@ -245,7 +245,7 @@ def _hand_ids(deck: Deck, names: Sequence[Optional[str]]) -> tuple[int, int, int
 
 def from_engine(obs: Mapping[str, Any], my_side: int, deck: Deck, *, history: Optional[dict] = None,
                 engine_deck: Optional[Sequence[str]] = None, unmapped: Optional[set] = None,
-                feature_version: int = 1) -> BoardState:
+                feature_version: int = 1, body_names: bool = False) -> BoardState:
     """Engine state -> BoardState in MY frame (me at the bottom). Accepts BOTH the raw ``observe()`` dict
     list-encoded frame on disk (entities ``[side, x, y, name, hp, max_hp(, kind)]``, towers
     ``[side, type, lane, x, y, hp, max_hp]``, ``elixir[2]``, optional ``players`` / ``effects``).
@@ -257,6 +257,7 @@ def from_engine(obs: Mapping[str, Any], my_side: int, deck: Deck, *, history: Op
     ``unmapped``: when a set is given, entities with no vocab id are dropped and their names collected;
     otherwise ``UnmappedName`` is raised. Crown towers (card_id -1) come from ``episode.crown_towers`` /
     ``towers`` and are DROPPED from ``units``.
+    ``body_names``: ``vocab.engine_unit_id``'s (feature versions below 5): spawned bodies named as the live reader does.
     """
     mirror = my_side == 1
     side_of = (lambda s: 0 if int(s) == my_side else 1)
@@ -337,7 +338,8 @@ def from_engine(obs: Mapping[str, Any], my_side: int, deck: Deck, *, history: Op
         # are higher level, so golemites read as Elixir Golems (IDENTITY_AUDIT #5). Normalise by the side's tower
         # level factor; level-11 sources (native, SIM) give factor 1.0 exactly -> unchanged.
         f = lvl_factor.get(int(s), 1.0)
-        cid = vocab.engine_unit_id(str(name), float(mhp) / f if abs(f - 1.0) > 0.02 else float(mhp))
+        cid = vocab.engine_unit_id(str(name), float(mhp) / f if abs(f - 1.0) > 0.02 else float(mhp),
+                                   body_names)
         if cid is None:
             if unmapped is None:
                 raise UnmappedName(str(name))

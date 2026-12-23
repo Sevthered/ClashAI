@@ -173,3 +173,19 @@ class TestDatasetGen(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_spawned_bodies_carry_the_name_on_screen_only_when_asked():
+    """Review 2026-12-22: the engine calls a Witch's skeleton 'witch'; the live reader says skeleton (20% of enemy tokens)."""
+    from pipeline import vocab
+    v = lambda n, hp, b: vocab.UNIT_VOCAB[vocab.engine_unit_id(n, hp, b)]
+    assert v("Witch", 81.0, False) == "witch" and v("Witch", 81.0, True) == "skeletons" and v("Witch", 696.0, True) == "witch"
+    assert v("SkeletonArmy", 81.0, True) == "skeletons" and v("Knight", 1766.0, True) == "knight"
+
+
+def test_filter_rows_keeps_each_rows_own_units():
+    import numpy as np
+    from pipeline.dataset_gen import filter_rows
+    a = {"tok": np.arange(6)[:, None], "off": np.array([0, 2, 2, 5, 6]), "sc": np.arange(4), "tick": np.arange(4)}
+    f = filter_rows(a, np.array([False, True, True, True]))
+    assert f["tok"][:, 0].tolist() == [2, 3, 4, 5] and f["off"].tolist() == [0, 0, 3, 4] and f["sc"].tolist() == [1, 2, 3]

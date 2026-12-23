@@ -215,9 +215,22 @@ _SPELL_BODY = {"barbarian_barrel": "barbarians",       # (a) measured 716 = barb
                "royal_delivery": "royal_recruit"}      # (a) measured 547 = one recruit
 
 
-def engine_unit_id(name: str, max_hp: Optional[float] = None) -> Optional[int]:
+# Bodies the engine names by their CARD although the screen (and the live reader) shows another unit: (max HP at level
+# 11 below which it is the spawn, that spawn's class). Review 2026-12-22: 20% of enemy tokens had another name live.
+CARD_BODIES = {
+    "skeleton_army": ((1e9, "skeletons"),), "witch": ((400, "skeletons"),), "furnace": ((400, "fire_spirit"),),
+    "goblin_gang": ((170, "spear_goblins"), (1e9, "goblins")), "tombstone": ((200, "skeletons"),),
+    "goblin_hut": ((400, "spear_goblins"),), "night_witch": ((300, "bats"),), "skeleton_barrel": ((150, "skeletons"),),
+    "minion_horde": ((1e9, "minions"),), "battle_ram": ((850, "barbarians"),), "barbarian_hut": ((850, "barbarians"),),
+    "goblin_giant": ((170, "spear_goblins"), (400, "goblins")), "goblin_drill": ((400, "goblins"),),
+    "three_musketeers": ((1e9, "musketeer"),), "goblin_curse": ((1e9, "goblins"),),
+    "elixir_blob": ((1e9, "elixir_golemite"),)}
+
+
+def engine_unit_id(name: str, max_hp: Optional[float] = None, body_names: bool = False) -> Optional[int]:
     """Engine entity (display name, max_hp) -> vocab id; None when unmapped (towers, placeholders,
-    names outside the vocab). With max_hp None a sub-spawn parent maps to the parent class."""
+    names outside the vocab). With max_hp None a sub-spawn parent maps to the parent class. ``body_names``: a body is
+    named for what it is on screen, not for its card (``CARD_BODIES``)."""
     k = engine_key(name)
     if k is None:
         return None
@@ -225,6 +238,8 @@ def engine_unit_id(name: str, max_hp: Optional[float] = None) -> Optional[int]:
         k = _SUBSPAWN[k](float(max_hp))
     elif max_hp is not None and k in _SPELL_BODY:
         k = _SPELL_BODY[k]
+    if body_names and max_hp is not None:
+        k = next((b for top, b in CARD_BODIES.get(k, ()) if float(max_hp) < top), k)
     return _ID.get(k)
 
 

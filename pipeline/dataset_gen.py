@@ -270,9 +270,12 @@ class _PublicRows(_Rows):
 
 
 def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_ticks: int = 0, feature_version: int = 1,
-                ref_deck: str = "icebow", only_ref: bool = False) -> dict[str, Any]:
+                ref_deck: str = "icebow", only_ref: bool = False, truth: bool = False, body_names: bool = False,
+                late_only: bool = False) -> dict[str, Any]:
     """One replay file -> its rows with card identities as indices into the returned local ``keys`` (-1 = pad).
     ``ref_deck``: the deck whose sides are returned as ``icebow_sides`` (the v3val flag; name kept for old readers).
+    ``truth``: only rows whose board can be true (``replay_truth``). ``body_names``: ``from_engine``'s. ``late_only``: only
+    rows from LATE_S on or with a tower down (extra replays for the thin part of the data).
     ``only_ref``: rows of those sides only; a replay with none returns ``{"skip": "no_ref_side"}`` before any build."""
     try:
         rec = read_record(path)
@@ -319,9 +322,31 @@ def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_t
                 continue
             if decks[s] is not None:
                 build_replay(rec, decks[s], rows, 0, wait_stride=wait_stride, play_window=play_window, val_pct=0,
-                             stats=st, shift_ticks=shift_ticks, feature_version=feature_version)
+                             stats=st, shift_ticks=shift_ticks, feature_version=feature_version,
+                             body_names=body_names)
         a = rows.arrays()
         n = len(a["sc"])
+        facts = {}
+        if n and (truth or late_only):
+            from .replay_truth import Truth, impossible, rows_down
+            down = rows_down(a["sc"], a["side"])
+            keep = np.ones(n, bool)
+            if truth:
+                tr = Truth(rec)
+                keep = tr.keep(a["tick"], down)
+                if not tr.known:
+                    st["truth_unknown_replays"] = 1
+                else:
+                    facts = {"cap": np.tile(tr.cap, (n, 1)), "level": np.full(n, tr.level), "overtime": np.full(n, tr.overtime)}
+                    st["rows_impossible_before"] = int(impossible(a["sc"], a["side"], a["tick"], **facts).sum())
+                st["rows_before_truth"], st["rows_truth_cut"] = n, int((~keep).sum())
+            if late_only:
+                keep &= (a["tick"] >= LATE_S * 20) | down.any((1, 2))
+            a = filter_rows(a, keep)
+            facts = {k: v[keep] for k, v in facts.items()}
+            n = len(a["sc"])
+        if not n:
+            return {"path": path, "skip": "no_true_rows" if truth else "no_rows", "stats": st}
         side = a["side"].astype(np.int64)
         sc = a["sc"]
         hs = sc[:, 7:43].reshape(n, 4, 9).argmax(-1)
@@ -349,7 +374,7 @@ def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_t
                 if bisect_right(observers[int(s)].ability_ticks, int(t)) else [], gid, observers[int(s)].own_events, int(t))
                 for s, t in zip(side, a['tick'])])
         return {
-            **extra,
+            **extra, **({"facts": facts} if facts else {}),
             "path": path, "tag": str(rec["tag"]), "keys": keys, "stats": st,
             "deck_keys": {s: sorted(keys[i] for i in ktbl[s, :8]) for s in (0, 1) if decks[s] is not None},
             "icebow_sides": ref_sides,
@@ -365,6 +390,20 @@ def replay_rows(path: str, wait_stride: int = 40, play_window: int = 20, shift_t
         }
     except Exception as ex:                                      # a corrupt / partial file is counted, not fatal
         return {"path": path, "error": f"{type(ex).__name__}: {ex}"}
+
+
+LATE_S = 120.0
+MAX_IMPOSSIBLE = 0.02           # a truth-filtered build with more impossible rows than this is refused
+
+
+def filter_rows(a: dict[str, np.ndarray], keep: np.ndarray) -> dict[str, np.ndarray]:
+    """``_Rows.arrays()`` restricted to the rows ``keep`` (unit tokens follow their row)."""
+    n, m = len(keep), np.diff(a["off"])
+    units = np.repeat(keep, m)
+    out = {k: (v[units] if k in ("tok", "unit_form") else v[keep]) for k, v in a.items() if k != "off"}
+    assert all(len(v) == n for k, v in a.items() if k not in ("tok", "unit_form", "off"))
+    out["off"] = np.concatenate([[0], np.cumsum(m[keep])]).astype(np.int64)
+    return out
 
 
 def _job(args: tuple) -> dict[str, Any]:
@@ -389,7 +428,8 @@ def tags_digest(tags) -> str:
 def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int = 0, workers: int = 4,
           wait_stride: int = 40, play_window: int = 20, val_pct: int = 10, v3val_npz: Path = V3VAL_NPZ,
           shift_ticks: int = 0, feature_version: int = 1, ref_deck: str = "icebow", only_ref: bool = False,
-          vocab_from: Optional[Path] = None, log=sys.stderr) -> dict[str, Any]:
+          vocab_from: Optional[Path] = None, truth: bool = False, body_names: bool = False, sample: int = 0,
+          late_extra: int = 0, log=sys.stderr) -> dict[str, Any]:
     """``ref_deck`` / ``only_ref``: see ``replay_rows``; with ``only_ref`` the v3val flag marks every VAL row (all rows
     are the reference deck's). ``vocab_from``: fixed card ids (``fixed_vocab``); a replay with a card outside it is
     skipped and counted (``skipped_vocab``), so the rows read the same embedding rows as the checkpoint."""
@@ -405,8 +445,16 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
                 files.append(str(f))
     if limit:
         files = files[:limit]
+    late = set()
+    if sample:                                                   # a seeded random part of ALL corpora (limit = the first N)
+        pick = np.random.default_rng(0).permutation(len(files))[: sample + late_extra]
+        late = {files[i] for i in pick[sample:]}
+        files = [files[i] for i in sorted(pick)]
+    if (truth or late) and feature_version >= 3:
+        raise ValueError("--truth / --late-extra are wired for feature versions 1 and 2")
     keep_val = v3val_tags(v3val_npz)
-    jobs = [(f, wait_stride, play_window, shift_ticks, feature_version, ref_deck, only_ref) for f in files]
+    jobs = [(f, wait_stride, play_window, shift_ticks, feature_version, ref_deck, only_ref, truth, body_names, f in late)
+            for f in files]
     spool = None
     if feature_version >= 4 and workers == 1:
         import uuid
@@ -439,6 +487,10 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
     if feature_version >= 4 and failed:
         raise ValueError(f'gen_v3.1 build refuses failed recordings: {len(failed)}; first={failed[0]}')
     skipped = Counter(r["skip"] for r in res if "skip" in r) if spool is None else Counter()
+    skip_stats: Counter = Counter()                              # what the truth filter cut from replays it emptied
+    for r in (res if spool is None else ()):
+        if "skip" in r:
+            skip_stats.update({k: v for k, v in (r.get("stats") or {}).items() if "truth" in k or "impossible" in k})
     if spool is None:
         res = [r for r in res if "error" not in r and "skip" not in r]
 
@@ -458,7 +510,7 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
     parts: dict[str, list[np.ndarray]] = {}
     disk_parts = ArraySpool(spool) if spool is not None else None
     tags: list[str] = []
-    st: Counter = Counter()
+    st: Counter = Counter(skip_stats)
     unmapped: set = set()
     sides_per_deck: Counter = Counter()
     for r in res:
@@ -510,6 +562,8 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
                 cols[key] = r[key].copy()
                 local = cols[key][..., 0].astype(np.int64)-1
                 cols[key][..., 0] = lut[local]
+        if "facts" in r:
+            cols.update({f"fact_{k}": v for k, v in r["facts"].items()})
         for k, v in cols.items():
             if disk_parts is not None:
                 disk_parts.append(k, v)
@@ -521,6 +575,12 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
     if not n:
         raise SystemExit(f"no rows from {len(files)} files ({len(failed)} failed)")
     arrs["off"] = np.concatenate([[0], np.cumsum(arrs.pop("n_tok"))]).astype(np.int64)
+    if truth:                                                    # the finished rows, not the filter's own word for it
+        from .replay_truth import impossible
+        bad = float(impossible(arrs["sc"], arrs["side"], arrs["tick"], arrs.pop("fact_cap"), arrs.pop("fact_level"),
+                               arrs.pop("fact_overtime")).mean())
+        if bad > MAX_IMPOSSIBLE:
+            raise SystemExit(f"build refused: {bad:.1%} of the rows show towers the real match rules out")
     for k in ("hand_card", "hand_form", "next_card", "next_form", "deck_card", "deck_form", "y_card", "y_wait_card"):
         arrs[k] = arrs[k].astype(np.int16)
     import torch                                                 # only for the shared label-grid helper
@@ -541,6 +601,10 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
         "v3val_tags_sha256": tags_digest(keep_val), "F": F, "S": S, "PAST_K": PAST_K,
         "ref_deck": ref_deck, "only_ref": only_ref, "vocab_from": str(vocab_from) if vocab_from is not None else None,
         "skipped": dict(skipped),
+        "body_names": body_names, "sample": sample, "late_extra": late_extra,
+        **({"truth": {"impossible_share": bad, "impossible_share_before":
+                      st["rows_impossible_before"] / max(1, st["rows_before_truth"]),
+                      "cut_share": st["rows_truth_cut"] / max(1, st["rows_before_truth"])}} if truth else {}),
         "sc_zeroed_cols": [SC_SLOT_COLS.start, SC_SLOT_COLS.stop],
         "past_cols": ["card", "form", "x", "y", "dt_s"], "card_pad": CARD_PAD,
         "forms": {"0": "base", "1": "evo", "2": "hero", "3": "pad"},
@@ -734,11 +798,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--only-ref", action="store_true", help="rows of --ref-deck sides only (fine-tune data)")
     ap.add_argument("--vocab-from", type=Path, default=None,
                     help="fixed card ids from a generalist checkpoint (.pt) or dataset meta (.json / .npz)")
+    ap.add_argument("--truth", action="store_true",
+                    help="keep only rows whose board can be true (pipeline.replay_truth); the build is refused when more "
+                         "than 2%% of its rows are still impossible")
+    ap.add_argument("--body-names", action="store_true",
+                    help="spawned bodies named for what they are on screen (vocab.CARD_BODIES), as the live reader does")
+    ap.add_argument("--sample", type=int, default=0, help="N random replays over all corpora (--limit: the first N)")
+    ap.add_argument("--late-extra", type=int, default=0,
+                    help="with --sample: this many more replays, only their rows from 2:00 on or with a tower down")
     a = ap.parse_args(argv)
     s = build(a.corpus, a.out, grid=a.grid, limit=a.limit, workers=a.workers, wait_stride=a.wait_stride,
               play_window=a.play_window, val_pct=a.val_pct, v3val_npz=a.v3val_npz,
               shift_ticks=a.shift_ticks, feature_version=a.feature_version, ref_deck=a.ref_deck,
-              only_ref=a.only_ref, vocab_from=a.vocab_from)
+              only_ref=a.only_ref, vocab_from=a.vocab_from, truth=a.truth, body_names=a.body_names,
+              sample=a.sample, late_extra=a.late_extra)
     print(json.dumps(s, default=str))
     return 0
 

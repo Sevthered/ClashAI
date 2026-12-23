@@ -865,6 +865,11 @@ def sim_cue_rows(match) -> np.ndarray:
         d[:, j] = np.inf
 
 
+def with_body_names(cfg: dict, policy) -> dict:
+    """``cfg`` for a policy trained on rows whose spawned bodies carry their own names (dataset_gen --body-names)."""
+    return dict(cfg, body_names=True) if getattr(policy, "body_names", False) else cfg
+
+
 def policy_feature_version(policy):
     return int(getattr(getattr(policy, "model", policy), "feature_version", 1))
 
@@ -1024,7 +1029,9 @@ def load_policy(ckpt, device: str = "cpu"):
     from pipeline.model_gen import load_model
     model, st = load_model(ckpt, torch.device(device))
     model.eval()
-    return GenPolicy(model, st["card_vocab"], st.get("opp_sim")), {"gen": True, "epoch": st.get("epoch"), "n_params": st.get("n_params"),
+    policy = GenPolicy(model, st["card_vocab"], st.get("opp_sim"))
+    policy.body_names = bool((st.get("data_meta") or {}).get("body_names"))
+    return policy, {"gen": True, "epoch": st.get("epoch"), "n_params": st.get("n_params"),
                                                  "deck": st.get("deck"), "grid": str(st["args"].get("grid", "lattice"))}
 
 
@@ -1208,7 +1215,8 @@ class Match:
                     self._public_lookahead_total = Counter()
                 self._public_lookahead_total.update(self.public_lookahead_counts)
         bs = from_engine(sim_compact(self, raw), self.side, self.deck, engine_deck=self.engine_deck,
-                         unmapped=self.unmapped, feature_version=self.feature_version)
+                         unmapped=self.unmapped, feature_version=self.feature_version,
+                         body_names=bool(cfg.get("body_names")))
         view = live_view(bs, self.rng_obs, self.deck, cfg["noise"]) if cfg["obs"] == "live" else bs
         if self.live_noise is not None:                      # only a cfg with obs_noise (the learner's) has one
             from pipeline.live_noise import apply_live_noise
@@ -1860,7 +1868,7 @@ def run_match(env, model, deck, entry: dict, k: int, cfg: dict) -> dict:
     version = enable_sim_features(env, model)
     if version >= 3:
         cfg = dict(cfg, feature_version=version)
-    m = Match(env, deck, entry, k, cfg)
+    m = Match(env, deck, entry, k, with_body_names(cfg, model))
     while not m.done:
         tok, mask, sc, past = m.prepare()
         if isinstance(model, GenPolicy):
@@ -1915,7 +1923,7 @@ def run_batch(make_env, model, deck, jobs, cfg: dict, n: int, on_result, on_skip
             if version >= 3:
                 over["feature_version"] = version
             try:
-                m = Match(env, deck, entry, k, {**cfg, **over, "entry_index": i})
+                m = Match(env, deck, entry, k, with_body_names({**cfg, **over, "entry_index": i}, model))
             except skip as exc:
                 free.append(env)
                 if on_skip:
@@ -1994,6 +2002,7 @@ class SelfPlaySide(Match):
     def __init__(self, env, names: Sequence[str], side: int, tag: str, k: int, cfg: dict, model=None):
         if policy_feature_version(model) >= 3:
             cfg = dict(cfg, feature_version=policy_feature_version(model))
+        cfg = with_body_names(cfg, model)
         self.timing = is_timing(model)                      # P2 opponents: gate_decode 'timing_head' (timing_cfg)
         if self.timing:
             cfg = timing_cfg(cfg)

@@ -523,6 +523,9 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-split-mismatch", action="store_true",
                     help="--finetune-from: warn instead of refusing when the dataset's validation split rule (val_pct, "
                          "v3val tag set) differs from the parent checkpoint's dataset")
+    ap.add_argument("--live-inputs", action="store_true",
+                    help="train AND select on rows with the live reader's errors (pipeline.live_aug); val is scored clean "
+                         "too (key 'clean')")
     ap.add_argument("--patience", type=int, default=0,
                     help="stop after this many epochs without a better --select (0 = run every epoch)")
     ap.add_argument("--max-steps", type=int, default=0)
@@ -595,6 +598,14 @@ def main(argv=None) -> int:
     v3_idx = np.where(arrs["v3val"] == 1)[0]
     rows = GenRows(arrs, tr_idx, dev)
     va, v3 = rows.view(va_idx), rows.view(v3_idx)
+    va_clean, live_gen = None, None
+    if a.live_inputs:
+        if a.feature_version > 2 or a.cue_data is not None:
+            raise ValueError("--live-inputs is wired for plain rows (feature versions 1 and 2, no cue sidecar)")
+        from .live_aug import LiveRows, live_batch
+        va_clean, va, v3 = va, LiveRows(va), LiveRows(v3)
+        live_gen = torch.Generator(device=dev)
+        live_gen.manual_seed(a.seed)
     p_row = None
     if a.deck_weighting == "sqrt":
         n_dk = np.bincount(arrs["deck_id"][tr_idx])
@@ -640,7 +651,7 @@ def main(argv=None) -> int:
     ckpt = a.out_dir / f"gen_{tag}.pt"
     hist, best, stale = [], -1.0, 0
     _args = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}
-    data_meta = {"split": split_rule(meta), "data": str(a.data)}
+    data_meta = {"split": split_rule(meta), "data": str(a.data), "body_names": bool(meta.get("body_names"))}
 
     def save(epoch: int, ev: dict) -> None:
         torch.save({"model": model.state_dict(), "args": _args, "deck": "generalist", "epoch": epoch, "val": ev,
@@ -672,6 +683,8 @@ def main(argv=None) -> int:
             torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
         for s in range(0, len(perm) - a.bs + 1, a.bs):
             b = rows.batch(perm[s:s + a.bs])
+            if live_gen is not None:
+                b = live_batch(b, live_gen)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
                 loss, parts = losses(model, b, mirror=(not a.no_mirror) and rng.random() < 0.5, grid=a.grid,
                                      rocket_context_weight=a.rocket_context_weight or 1.0)
@@ -696,6 +709,9 @@ def main(argv=None) -> int:
                    "seconds": round(time.time() - t0),
                    "gpu_peak_mb": round(torch.cuda.max_memory_allocated() / 2 ** 20) if dev.type == "cuda" else None,
                    "v3val": ev_v3})
+        if va_clean is not None:
+            c = evaluate(model, va_clean, grid=a.grid)
+            ev["clean"] = {k: c[k] for k in ("cell_tile_top1", "card_top1", "gate_bal_acc")}
         ev["select_score"] = select_score(ev, a.select)
         hist.append(ev)
         print(json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev.items()
