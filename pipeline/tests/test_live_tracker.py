@@ -248,3 +248,45 @@ def test_refused_dropped_digit_reads_are_not_rubble():
     for k in range(1, 20):
         frac, alive = tt.update([None, 3052, 3052, None, 3052, 284], k * 0.5)
     assert alive[5] and abs(frac[5] - 2184 / 3052) < 1e-6
+
+
+def test_tesla_is_tapped_right_of_its_corner():
+    """auto23-27: the tap on the corner itself landed one tile left (x >= 7)."""
+    from pipeline.live.agent import snap_tap, tap_point
+    x, y = snap_tap("tesla", 9.1 / 18, 20.9 / 32)
+    tx, ty = tap_point("tesla", x, y)
+    assert (round(x * 18, 6), round(y * 32, 6)) == (9.0, 21.0) and (round(tx * 18, 6), round(ty * 32, 6)) == (9.5, 21.0)
+    assert tap_point("x_bow", 0.5, 0.6) == (0.5, 0.6)
+
+
+def test_damage_and_a_lost_digit_on_the_same_read():
+    """auto26 match 8: 1511 read 151 for 19 s; auto24 match 9: 1110 read 110 for 60 s."""
+    from pipeline.live.agent import TowerTracker
+    for before, read, after in ((1630, 151, 1290), (1200, 110, 988), (2500, 282, 1865)):
+        tt = TowerTracker()
+        tt.update([None, 2534, 2534, None, 3052, 3052], 0.0)
+        t = 0.0
+        for v in [2600, before, before] + [read] * 20:
+            t += 0.5
+            frac, alive = tt.update([None, 2534, 2534, None, v, 3052], t)
+        assert alive[4] and abs(frac[4] - before / 3052) < 1e-6, read
+        for v in (after, after):
+            t += 0.5
+            frac, _ = tt.update([None, 2534, 2534, None, v, 3052], t)
+        assert abs(frac[4] - after / 3052) < 1e-6
+
+
+def test_a_princess_burst_down_a_digit_place_is_taken():
+    """auto23 match 5: 2286 -> 882 -> 640 -> rubble was real."""
+    from pipeline.live.agent import TowerTracker
+    tt = TowerTracker()
+    tt.update([None, 2534, 2286, None, 3052, 3052], 0.0)
+    for k, v in enumerate((882, 640, 519), 1):
+        frac, _ = tt.update([None, 2534, v, None, 3052, 3052], k * 0.5)
+    assert abs(frac[2] - 519 / 2534) < 1e-6
+
+
+def test_a_king_losing_any_digit_is_a_misread():
+    from pipeline.live.agent import TowerTracker as T
+    assert T.lost_digit(415, 4300, True) and T.lost_digit(343, 3500, True) and T.lost_digit(681, 2700, True)
+    assert not T.lost_digit(681, 2700, False) and not T.lost_digit(980, 1100, True) and not T.lost_digit(95, 199, True)

@@ -129,3 +129,19 @@ def test_launch_rule_ignores_a_weak_pair_that_never_left_the_king():
     seq = [(0.0, 464, 468, 0.71), (0.5, 464, 500, 0.57)]
     assert _feed(BarrelWatch(min_pair=THR), seq)[-1] is not None
     assert _feed(BarrelWatch(min_pair=THR, launch_rule=True), seq)[-1] is None
+
+
+def test_no_answer_at_a_tower_already_down():
+    """10 of 25 live barrel casts went to a ruin; the barrel was flying to my King (auto27 match 1, 135 s)."""
+    from types import SimpleNamespace
+    from pipeline.live.agent import barrel_threat
+    from pipeline.live.barrel import BarrelThreat
+    opp = SimpleNamespace(cycle=SimpleNamespace(state=lambda: {"deck": []}))
+    for tower, dead in (("L", 1), ("R", 2)):
+        bw = SimpleNamespace(update=lambda t, img, tw=tower: BarrelThreat(tw, 3.5, t), skeleton_barrel=lambda t, u: None)
+        alive = [True] * 6
+        assert barrel_threat(bw, opp, 1.0, None, [], alive).tower == tower
+        alive[3 - dead] = False                             # the other lane's tower does not matter
+        assert barrel_threat(bw, opp, 1.0, None, [], alive).tower == tower
+        alive[dead] = False
+        assert barrel_threat(bw, opp, 1.0, None, [], alive) is None

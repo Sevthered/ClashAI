@@ -26,7 +26,8 @@ from typing import Optional
 
 import numpy as np
 
-XBOW30_ENGINE = ["Xbow", "Tesla@evolution", "Knight@hero", "Archer@evolution", "Fireball", "Skeletons",
+# my account's forms (battle log 2026-12-22: evolved Tesla and Archers, a plain Knight)
+XBOW30_ENGINE = ["Xbow", "Tesla@evolution", "Knight", "Archer@evolution", "Fireball", "Skeletons",
                  "ElectroSpirit", "Log"]
 XBOW30_BAB = ["x_bow", "tesla", "knight", "archers", "fireball", "skeletons", "electro_spirit", "the_log"]
 COSTS = {"x_bow": 6, "tesla": 4, "knight": 3, "archers": 3, "fireball": 4, "skeletons": 1, "electro_spirit": 1,
@@ -68,12 +69,40 @@ PRINCESS_FULL_FALLBACK, KING_PER_PRINCESS = 3052.0, 4824.0 / 3052.0   # level 11
 MY_KING_FULL = 4824.0      # this account's King (battle log 2026-12-21); its princesses are 2534, another level
 
 
+# The game puts a corner card on the corner LEFT of the tap (floor), and our board x is ~1.5 px short at the centre: 234
+# Teslas tapped on the corner itself (auto23-27) landed one tile left from x = 7 on (y was right in all). So the tap goes
+# half a tile right of the corner it is meant for.
+CORNER_TAP_DX = 0.5
+# My own just-played card, until the reader sees it: a card lands ~1.6 s after its decision frame and then deploys in
+# gold, unread (auto23-27: Knight read in 1-10% of reads up to 2.5 s after the play, Tesla 2-4% at 1.5-2.5 s, both 60-80%
+# after). Training boards show it from the next tick; without it the model spent again (142 of 617 plays of auto26/27
+# would not have fired). (detector name, vocab key, x and y offset in tiles)
+OWN_SHOW_S, OWN_SHOW_BUILDING_S, OWN_SHOW_R = 2.6, 3.0, 3.0
+OWN_BODIES = {"knight": [("knight", "knight", 0.0, 0.0)], "tesla": [("tesla", "tesla", 0.0, 0.0)],
+              "x_bow": [("x_bow", "x_bow", 0.0, 0.0)], "electro_spirit": [("electro_spirit", "electro_spirit", 0.0, 0.0)],
+              "archers": [("archer", "archers", -0.5, 0.0), ("archer", "archers", 0.5, 0.0)],
+              "skeletons": [("skeleton", "skeletons", -0.5, 0.3), ("skeleton", "skeletons", 0.5, 0.3),
+                            ("skeleton", "skeletons", 0.0, -0.6)]}     # the formations of the training rows
+# A frame this old in a battle is a frozen stream (the timer alone changes the screen every second): no decision on it;
+# after STALE_REOPEN_S the video link is opened again.
+STALE_S, STALE_REOPEN_S = 2.0, 8.0
+# A clock this far back from the last one read (three reads running) is a new match; a match first read later than
+# LATE_START_S was joined midway. (An overtime "+1:40" misread as "1:40" gives 60 s or more, never a new match.)
+NEW_MATCH_BACK_S, NEW_MATCH_MAX_S, LATE_START_S = 30.0, 60.0, 20.0
+LEAVE_S = 30.0              # after the last match: this long to clear the result screens
+
+
+def tap_point(card: str, x: float, y: float) -> tuple[float, float]:
+    """Where to tap so that ``card`` lands on the board point ``snap_tap`` chose."""
+    return (min(x + CORNER_TAP_DX / 18, 1.0), y) if card in CORNER_CARDS else (x, y)
+
+
 def snap_tap(card: str, x: float, y: float) -> tuple[float, float]:
-    """Board point (x, y) -> where to tap. The game places on whole tiles, and a half-tile cell centre sits 0.25 tile
+    """Board point (x, y) -> where the card should land. The game places on whole tiles, and a half-tile cell centre sits 0.25 tile
     (~6 px) from a tile edge (match 5's X-Bow landed on the 12/11 boundary; 11.5 tiles from my back wall is out of
     the enemy princess's reach, 12.5 is the pros' lock spot): tap the centre of the tile the point lies in, except
     for ``CORNER_CARDS``, which the game centres on tile corners (R1 review: every Tesla in the replays has
-    x, y % 1000 == 0; X-Bow, Cannon, troops and spells sit at 500): tap the nearest corner."""
+    x, y % 1000 == 0; X-Bow, Cannon, troops and spells sit at 500): the nearest corner (tapped at ``tap_point``)."""
     if card in CORNER_CARDS:
         return float(np.round(x * 18) / 18), float(np.round(y * 32) / 32)
     return float((np.floor(x * 18) + 0.5) / 18), float((np.floor(y * 32) + 0.5) / 32)
@@ -143,7 +172,8 @@ class TowerTracker:
     CONFIRM_TOL, RAISE_MIN = 0.01, 0.05
 
     def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0,
-                 my_king_max: Optional[float] = None):
+                 my_king_max: Optional[float] = None, late_start: bool = False):
+        self.late_start = late_start            # first seen mid-match: a princess never read may be down already
         self.pending_low: list[Optional[float]] = [None] * 6
         self.max = [None] * 6
         self.cur: list[Optional[float]] = [None] * 6
@@ -164,6 +194,19 @@ class TowerTracker:
         # a dropped leading digit can leave a leading zero: 1052 -> "052" reads 52 (auto23 match 16)
         return any((r[:k] + r[k + 1:]).lstrip("0") == s for k in range(len(r))) and len(r) > len(s)
 
+    @staticmethod
+    def lost_digit(v: float, ref: Optional[float], king: bool) -> bool:
+        """``v`` reads as a value at or a little below ``ref`` with one digit missing: damage and a dropped digit on
+        the same read (1511 read 151, 1110 read 110: neighbouring 1s merge; auto24 match 9 held 110 for 60 s). A
+        princess can really fall a whole digit place in one burst (2286 -> 882), so for her the leading digit must
+        stay; a King's fall is never that fast. auto23-27: refused 11 times, every time a misread."""
+        if ref is None or ref < 1000:
+            return False
+        s, r = str(int(v)), str(int(round(ref)))
+        if len(s) != len(r) - 1 or not (king or s[0] == r[0]):
+            return False
+        return any(int(s[:k] + d + s[k:]) <= ref for k in range(len(s) + 1) for d in "0123456789" if k or d != "0")
+
     def update(self, hp: list[Optional[int]], now: float) -> tuple[list[Optional[float]], list[bool]]:
         for i, v in enumerate(hp):
             raw = v                                          # digits were read: the tower stands, even if v is refused
@@ -174,7 +217,8 @@ class TowerTracker:
                 ref_max = self.conf_max[i - 1 if i in (2, 5) else i + 1]
             if v is not None and ref_max is not None and self.cur[i] is None and self.dropped_digit(v, ref_max):
                 v = None                                     # a first read 484 against 4824, 352 against 3052
-            if v is not None and any(self.dropped_digit(v, ref) for ref in (self.cur[i], self.pending_low[i])):
+            if v is not None and any(self.dropped_digit(v, ref) or self.lost_digit(v, ref, i in (0, 3))
+                                     for ref in (self.cur[i], self.pending_low[i])):
                 v = None                                     # 2726 -> 276; a real fall never drops a whole digit place
             if v is not None:
                 if self.max[i] is None or (self.cur[i] is None and v > self.max[i]):
@@ -230,8 +274,11 @@ class TowerTracker:
             gone = (i not in (0, 3) and unread is not None and low is not None
                     and ((low < self.rubble_frac and unread >= self.rubble_s)
                          or (low < self.RUBBLE_LONG_FRAC and unread >= self.RUBBLE_LONG_S)))
+            # standing princesses read within 2 s of a match start (244 of 244, auto23-27)
+            gone = gone or (self.late_start and i not in (0, 3) and self.max[i] is None and unread is not None
+                            and unread >= self.RUBBLE_LONG_S)
             if gone:
-                f, self.cur[i] = 0.0, 0.0
+                f, self.cur[i] = 0.0, (None if self.max[i] is None else 0.0)
             frac.append(1.0 if (f is None and i in (0, 3)) else f)
             alive.append(not (f is not None and f <= 0.0))
         return frac, alive
@@ -277,15 +324,18 @@ class LivePolicy:
     def new_match(self) -> None:
         """Forget everything one match taught (live and offline loops call this at a match start)."""
         self.done, self.prev_hand, self.prev_enemy, self.last_elixir = [], None, [], None
-        self.tracks, self.hand_mem, self.next_mem, self._pending = [], None, None, []
+        self.tracks, self.hand_mem, self.next_mem, self._pending, self.played = [], None, None, [], []
         self.siege.reset()
         self.wincon.reset()
 
-    def _forget_slot(self, pos: int) -> None:
-        """A play from hand position ``pos`` took: that slot gets the next card, which leaves the next slot."""
+    def _slot_played(self, pos: int, card: str) -> None:
+        """A play of ``card`` from hand position ``pos`` took: the slot gets the next card (blank for ~1.3 s; it was fed
+        as an empty card, which training never has), and the card of my third play before this one becomes the next
+        (auto24-27: 1135 of 1141 arriving cards and 946 of 949 new next cards follow the cycle)."""
+        self.played = getattr(self, "played", []) + [card]
         if getattr(self, "hand_mem", None):
-            self.hand_mem[pos] = None
-        self.next_mem = None
+            self.hand_mem[pos] = getattr(self, "next_mem", None)
+        self.next_mem = self.played[-4] if len(self.played) >= 4 else None
 
     def confirm(self) -> None:
         """The last decision's tap was confirmed (or a dry / offline run): only now does a guard count it as answered
@@ -364,6 +414,26 @@ class LivePolicy:
         reads.units.extend(moved(t0, p) for t0, p in held)
         return len(held)
 
+    def show_own(self, reads) -> int:
+        """In place: add my cards accepted in the last OWN_SHOW_S that this read lacks, where they were played, flagged
+        ``held`` (see OWN_BODIES). Returns the bodies added. Call after ``coast``."""
+        from .perception import Detection
+        t, n = float(reads.t_sec), 0
+        card_of_slot = {sl: k for k, sl in self.slot_of_bab.items()}
+        for tk, sl, x, y in self.done:
+            card = card_of_slot[sl]
+            show_s = OWN_SHOW_BUILDING_S if card in OWN_BUILDINGS else OWN_SHOW_S
+            if card not in OWN_BODIES or not 0.0 <= t - tk / 20.0 <= show_s:
+                continue
+            if any(d.side == 0 and d.bab == OWN_BODIES[card][0][0]
+                   and np.hypot((d.x - x) * 18, (d.y - y) * 32) <= OWN_SHOW_R for d in reads.units):
+                continue
+            for bab, key, dx, dy in OWN_BODIES[card]:
+                reads.units.append(Detection(key, 0, float(np.clip(x + dx / 18, 0, 1)), float(np.clip(y + dy / 32, 0, 1)),
+                                             0.9, bab, held=True))
+                n += 1
+        return n
+
     def board(self, reads, frac, alive, opp_elixir: float = OPP_ELIXIR_PRIOR):
         from pipeline import obs_contract as OC
         units = []
@@ -390,7 +460,8 @@ class LivePolicy:
         mem = getattr(self, "hand_mem", None) or [None] * len(reads.hand)
         names = [c or mem[i] for i, c in enumerate(reads.hand)]
         self.hand_mem = [c or mem[i] for i, c in enumerate(reads.hand)]
-        nxt_name = reads.next_card or getattr(self, "next_mem", None)
+        # while a slot is blank the next box still shows the card on its way into it
+        nxt_name = reads.next_card if reads.next_card and reads.next_card not in names else getattr(self, "next_mem", None)
         self.next_mem = nxt_name
         hand = tuple(self.deck.card_ids[self.slot_of_bab[c]] if c else -1 for c in names)
         nxt = self.deck.card_ids[self.slot_of_bab[nxt_name]] if nxt_name else -1
@@ -435,6 +506,8 @@ class LivePolicy:
                 ready_slots[self.slot_of_bab[c]] = True
         elixir = float(reads.elixir if reads.elixir is not None else (self.last_elixir or 0))
         allowed = self.E.allowed_slots(hand[0] & ready_slots, self.costs, elixir)
+        if reads.elixir is None:                 # a match that ended with its clock still lit: hand slot 1 is "Play Again"
+            allowed[:] = False                   # (186 of 21,316 reads of auto23-27, all but 12 in a match's last seconds)
         from . import guards as G
         t_now = float(reads.t_sec)
         threat = self.siege.update(t_now, reads.units)
@@ -498,6 +571,8 @@ class LivePolicy:
                 allowed[d["slot"]] = False                      # the model picks again without the Log, or waits
                 d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False,
                                        device=self.device)
+        if reads.elixir is None:
+            d = dict(d, why="elixir_unread")
         d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2),
                  **({"log_guard_blocked_cell": guarded} if guarded is not None else {}),
                  **({"rule": rule} if rule else {}),
@@ -524,8 +599,9 @@ class LivePolicy:
                 # an answer card in the siege lane (review 2026-12-21: a Knight played anywhere used up a forced answer)
                 self._pending.append(lambda sg=self.siege, t=t_now: sg.answered(t))
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
-            d.update(x=round(x, 4), y=round(y, 4), card=card, hand_pos=reads.hand.index(card))
-            self._pending.append(lambda pos=d["hand_pos"]: self._forget_slot(pos))
+            tx, ty = tap_point(card, x, y)
+            d.update(x=round(x, 4), y=round(y, 4), tap=[round(tx, 4), round(ty, 4)], card=card, hand_pos=reads.hand.index(card))
+            self._pending.append(lambda pos=d["hand_pos"], c=card: self._slot_played(pos, c))
         return d
 
 
@@ -586,13 +662,21 @@ class FrameSaver:
 
     def _run(self) -> None:
         from PIL import Image
-        last = -1
+        from .capture import LinkLost
+        last = None
         while not self.stop_ev.wait(self.dt):
-            fr = self.src.latest()
-            if fr is None or fr.index == last:
+            try:
+                fr = self.src.latest()
+            except LinkLost:                              # the main loop opens it again
                 continue
-            last = fr.index
-            Image.fromarray(fr.image).save(self.out / f"f_{int(time.monotonic() * 1000):012d}.jpg", quality=self.q)
+            if fr is None or fr is last:
+                continue
+            last = fr
+            try:
+                Image.fromarray(fr.image).save(self.out / f"f_{int(time.monotonic() * 1000):012d}.jpg", quality=self.q)
+            except OSError as e:
+                print(f"frame saving stopped: {e}", flush=True)
+                return
             self.n += 1
 
     def stop(self) -> None:
@@ -620,16 +704,19 @@ def _jsonable(r) -> dict:
     return out
 
 
-def barrel_threat(bw, opp, t: float, image, units):
+def barrel_threat(bw, opp, t: float, image, units, alive=(True,) * 6):
     """A Goblin / Skeleton Barrel to answer, or None. Looked for all match, whatever the tracked deck says: against the
     battle log no "complete" deck was fully right (33 of auto23/24, mean 4.5 of 8 cards) and 6 of 15 Goblin Barrel
-    opponents were complete without it, so a deck gate would stop answering real barrels (2026-12-22)."""
+    opponents were complete without it, so a deck gate would stop answering real barrels (2026-12-22). ``alive``: tower
+    flags; a barrel on a lane whose princess is down flies to my King, and the answer went to the ruin (10 of 25 casts
+    of auto24-27), so there the rule stays out."""
     if bw is None:
         return None
     from .barrel import PAIR_MIN_SCORE, THR
     if hasattr(bw, "min_pair"):                  # strict until their Goblin Barrel is seen, then sensitive
         bw.min_pair = THR if "goblin_barrel" in (opp.cycle.state().get("deck") or []) else PAIR_MIN_SCORE
-    return bw.update(t, image) or bw.skeleton_barrel(t, units)
+    th = bw.update(t, image) or bw.skeleton_barrel(t, units)
+    return None if th is not None and not alive[1 if getattr(th, "tower", "") == "L" else 2] else th
 
 
 def make_namer(a, perc):
@@ -679,9 +766,10 @@ def run_offline(a) -> int:
             pol.own_fix(r)
             renamed = namer.update(r.t_sec, r.units) if namer is not None else []
             oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
-            bt = barrel_threat(bw, opp, r.t_sec, img, r.units)
+            bt = barrel_threat(bw, opp, r.t_sec, img, r.units, alive)
             pol.lead(r)
             pol.coast(r, hold=a.coast)
+            pol.show_own(r)
             d = pol.decide(r, frac, alive, oe, barrel=bt)
             if d["play"]:                                              # offline: every tap counts as confirmed
                 pol.confirm()
@@ -703,7 +791,7 @@ def run_offline(a) -> int:
 
 
 def run_live(a) -> int:
-    from .capture import FrameSource
+    from .capture import FrameSource, LinkLost, PhoneLink
     from .control import Controller, device_warp, load_device
     from .perception import Perception, to_ref
     from .scrcpy_link import ScrcpyLink
@@ -723,8 +811,7 @@ def run_live(a) -> int:
     warp = device_warp(profile, OC.load_deck("xbow30"))
     log = open(a.log, "a", encoding="utf-8")
     matches = 0
-    with ScrcpyLink(max_size=1280, control=not a.dry_run) as link:
-        src = FrameSource(link).start()
+    with PhoneLink(lambda: ScrcpyLink(max_size=1280, control=not a.dry_run), FrameSource) as src:
         try:
             if src.wait_newer(0, timeout=10) is None:
                 print("no frame from the phone within 10 s")
@@ -732,7 +819,7 @@ def run_live(a) -> int:
             if src.stream_size != (720, 1280):
                 print(f"stream is {src.stream_size}, expected 720x1280: run `adb shell wm size 720x1280` first")
                 return 2
-            ctl = Controller(link.send, lambda: src.stream_size, profile, warp)
+            ctl = Controller(src.send, lambda: src.stream_size, profile, warp)
             from .foreground import ForegroundWatch, OFFICIAL_PKG
             from .scrcpy_link import find_adb
             fg = ForegroundWatch(find_adb()).start()
@@ -745,159 +832,206 @@ def run_live(a) -> int:
             towers, in_match, last_battle, next_t = None, False, 0.0, 0.0
             standing = (True,) * 6          # the last tracker's alive flags: the unit reader masks only standing towers
             next_nav, idle_since, warned = 0.0, time.monotonic(), False
-            from .menus import (BATTLE_TAP, CHEST_MAX_TAPS, CHEST_TAP, CLOSE_TAP, GIFT_TAP, NAUGHTY_TAP, NICE_TAP,
-                                STAY_TAP, frozen_result, ok_button, screen)
-            chest_taps = 0
-            gift_tapped = False
+            from .menus import (BATTLE_TAP, CHEST_TAP, CLOSE_TAP, END_SCREENS, GIFT_TAP, NAUGHTY_TAP, NICE_TAP, STAY_TAP,
+                                NavGate, frozen_result, ok_button, screen)
+            nav, end_reads, new_reads, last_t, stale_warned = NavGate(), 0, 0, None, False
+            leave_by = None
+
+            def end_match(why: str) -> bool:
+                """Close the running match; True when it was the last one asked for."""
+                nonlocal in_match, standing, matches
+                in_match, standing = False, (True,) * 6
+                matches += 1
+                nav.match_over()
+                print(f"match {matches} over ({why})", flush=True)
+                log.write(json.dumps({"event": "match_end", "n": matches, "why": why, "time": time.time()}) + "\n")
+                log.flush()
+                if a.cr_tag:                             # official battle log: real result, mode, opponent deck
+                    import threading
+                    from .cr_api import pull_after_match
+                    threading.Thread(target=pull_after_match, args=(a.cr_tag, cr_q), daemon=True).start()
+                return bool(a.matches and matches >= a.matches)
+
             print("auto-queue: OK on the result screen, Battle on the menu" if a.auto_queue
                   else "waiting for a match (start it on the phone) ...", flush=True)
             while True:
-                now = time.monotonic()
-                if now < next_t:
-                    time.sleep(min(0.02, next_t - now))
-                    continue
-                next_t = now + a.decide_every
-                fr = src.latest()
-                if fr is None:
-                    continue
-                r = perc.read(fr.image, standing=standing)
-                if r.in_battle and frozen_result(fr.image, r.elixir):
-                    r.in_battle = False
-                if not r.in_battle and a.auto_queue and now >= next_nav and fg.official():
-                    scr = screen(fr.image)
-                    more = not a.matches or matches + int(in_match) < a.matches
-                    act = None
-                    if scr == "leave_popup":                   # never leave the Gift Tokens round: Stay
-                        act, tap, wait = "Stay", STAY_TAP, 1.5
-                    elif scr == "gift_pick" and a.gift_pick != "skip":   # operator's choice, inside the 6 s window
-                        act, tap, wait = a.gift_pick.capitalize(), (NAUGHTY_TAP if a.gift_pick == "naughty"
-                                                                    else NICE_TAP), 2.0
-                    elif scr in ("gift_close", "gift_add"):     # Close / "Add to tree" (same spot)
-                        act, tap, wait = ("Close" if scr == "gift_close" else "Add to tree"), CLOSE_TAP, 1.5
-                    elif scr == "chest" and chest_taps < CHEST_MAX_TAPS:   # free reward after a win: roll, open, dismiss
-                        act, tap, wait = "open", CHEST_TAP, 1.2
-                        chest_taps += 1
-                    elif scr == "result" and not gift_tapped and a.gift_pick != "skip":   # pick the gift first
-                        act, tap, wait = "gift box", GIFT_TAP, 1.0
-                        gift_tapped = True
-                    elif scr == "result":
-                        act, tap, wait = "OK", ok_button(fr.image), 3.0
-                    elif scr == "menu" and more and not in_match:
-                        act, tap, wait = "Battle", BATTLE_TAP, 6.0
-                    if act is not None:
-                        ctl.tap_frame(*tap)
-                        next_nav, idle_since, warned = now + wait, now, False
-                        print(f"auto-queue: {scr} -> tap {act}", flush=True)
-                        log.write(json.dumps({"event": "nav", "screen": scr, "tap": act, "time": time.time()}) + "\n")
-                        log.flush()
-                    elif now - idle_since > 120 and not warned:
-                        warned = True
-                        print("auto-queue: no battle, menu or result screen for 120 s (popup?) -- waiting", flush=True)
-                if not r.in_battle:
-                    if in_match and now - last_battle > a.end_after_s:
-                        in_match = False
-                        standing = (True,) * 6
-                        matches += 1
-                        print(f"match {matches} over (no timer for {a.end_after_s:.0f} s)", flush=True)
-                        log.write(json.dumps({"event": "match_end", "n": matches, "time": time.time()}) + "\n")
-                        log.flush()
-                        if a.cr_tag:                     # official battle log: real result, mode, opponent deck
-                            import threading
-                            from .cr_api import pull_after_match
-                            threading.Thread(target=pull_after_match, args=(a.cr_tag, cr_q), daemon=True).start()
-                        if a.matches and matches >= a.matches:
-                            return 0
-                    while not cr_q.empty():                  # results of the battle-log thread (written here: one writer)
-                        ev = cr_q.get()
-                        print(f"battlelog: {ev.get('summary') or ev.get('error')}", flush=True)
-                        log.write(json.dumps({k: v for k, v in ev.items() if k != "summary"}) + "\n")
-                        log.flush()
-                    continue
-                last_battle = idle_since = now
-                if not in_match:
-                    gift_tapped, chest_taps = False, 0
-                    in_match, towers = True, TowerTracker(my_king_max=MY_KING_FULL)
-                    pol.new_match()
-                    if bw is not None:
-                        bw.reset()
-                    opp.reset()
-                    if namer is not None:
-                        namer.reset()
-                    spells.reset()
-                    clock.reset()
-                    perc._last_cards = None
-                    perc.reset_towers()
-                    print("match started", flush=True)
-                    log.write(json.dumps({"event": "match_start", "time": time.time()}) + "\n")
-                    standing = (True,) * 6
-                    # review 2026-12-21: the first read of a match used the last match's tower heights and card memory
-                    # and seeded the new tracker's max; read this frame again on the fresh state
-                    r = perc.read(fr.image, standing=standing)
-                    if not r.in_battle:
+                try:
+                    now = time.monotonic()
+                    if now < next_t:
+                        time.sleep(min(0.02, next_t - now))
                         continue
-                r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
-                frac, alive = towers.update(r.tower_hp, now)
-                standing = tuple(alive)
-                pol.own_fix(r)
-                renamed = namer.update(r.t_sec, r.units) if namer is not None else []
-                oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
-                sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
-                bt = barrel_threat(bw, opp, r.t_sec, fr.image, r.units)
-                led = pol.lead(r)                                   # after the counter / spells: they track measured
-                n_held = pol.coast(r, hold=a.coast)
-                d = pol.decide(r, frac, alive, oe, barrel=bt)
-                rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held,"t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
-                       "decision": d, "opp_cycle": opp.cycle.state(),
-                       "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
-                if renamed:
-                    rec["renamed"] = renamed                         # [read name, name used]
-                if d["play"] and not a.dry_run and not fg.official():
-                    rec["foreground_block"] = fg.pkg                 # decided, never tapped: not the official app
-                    pol._pending = []
-                    print(f"t={r.t_sec:.0f} not tapping: foreground {fg.pkg!r}", flush=True)
-                elif d["play"] and not a.dry_run:
-                    pos = d["hand_pos"]
-                    card_px, cell_px = ctl.play(pos, d["x"], d["y"])
-                    rec.update(card_px=card_px, cell_px=cell_px)
-                    ok = False
-                    t_end = time.monotonic() + a.confirm_s
-                    while time.monotonic() < t_end:
-                        time.sleep(0.1)
-                        f2 = src.latest()
-                        if f2 is None or f2.index == fr.index:
+                    next_t = now + a.decide_every
+                    fr = src.latest()
+                    if fr is None:
+                        continue
+                    r = perc.read(fr.image, standing=standing)
+                    if r.in_battle and frozen_result(fr.image, r.elixir):
+                        r.in_battle = False
+                    scr = None if r.in_battle else screen(fr.image)
+                    end_reads = end_reads + 1 if scr in END_SCREENS else 0
+                    if in_match and not r.in_battle:         # only its own end screen ends a match: the timer can be hidden
+                        why = (f"{scr} screen" if end_reads >= 2 else
+                               f"no timer for {a.end_after_s:.0f} s" if now - last_battle > a.end_after_s else None)
+                        if why and end_match(why):
+                            if not a.auto_queue:
+                                return 0
+                            leave_by = now + LEAVE_S         # the last match: clear its screens first, back to the menu
+                    if leave_by is not None and (scr == "menu" or now > leave_by):
+                        return 0
+                    if in_match and r.in_battle and last_t is not None and r.t_sec < min(last_t - NEW_MATCH_BACK_S,
+                                                                                         NEW_MATCH_MAX_S):
+                        new_reads += 1                       # the clock went back: the next match is on already
+                        if new_reads < 3:
                             continue
-                        h2, _, _ = perc.read_cards(to_ref(f2.image))
-                        # a played card's slot reads BLANK for ~1.3 s before the next card slides in (auto25 frames,
-                        # 4 plays), so blank is the accept signal; a whole-hand blank read is not (review 2026-12-21)
-                        others = sum(h2[j] is not None for j in range(len(h2)) if j != pos)
-                        if h2[pos] != d["card"] and others >= 2:
-                            ok = True
-                            rec["confirm_hand"] = list(h2)
-                            break
-                    rec["accepted"] = ok
-                    if ok:
-                        pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))
+                        if end_match("the clock started again"):
+                            return 0
+                    if r.in_battle:
+                        new_reads = 0
+                        age = time.perf_counter() - fr.t_host
+                        if age > STALE_S:                    # frozen video: a tap now would be blind
+                            if not stale_warned:
+                                stale_warned = True
+                                print(f"video frozen for {age:.0f} s in a battle: no taps", flush=True)
+                            if age > STALE_REOPEN_S:
+                                raise LinkLost(f"no new frame for {age:.0f} s")
+                            continue
+                        stale_warned = False
+                    if scr is not None and a.auto_queue and now >= next_nav and fg.official():
+                        more = not a.matches or matches + int(in_match) < a.matches
+                        act = None
+                        if scr == "leave_popup":                   # never leave the Gift Tokens round: Stay
+                            act, tap, wait = "Stay", STAY_TAP, 1.5
+                        elif scr == "gift_pick" and a.gift_pick != "skip":   # operator's choice, inside the 6 s window
+                            act, tap, wait = a.gift_pick.capitalize(), (NAUGHTY_TAP if a.gift_pick == "naughty"
+                                                                        else NICE_TAP), 2.0
+                        elif scr in ("gift_close", "gift_add"):     # Close / "Add to tree" (same spot)
+                            act, tap, wait = ("Close" if scr == "gift_close" else "Add to tree"), CLOSE_TAP, 1.5
+                        elif scr == "chest":                         # free reward after a win: roll, open, dismiss
+                            act, tap, wait = "open", CHEST_TAP, 1.2
+                        elif scr == "result" and not nav.done("gift box") and a.gift_pick != "skip":   # pick the gift first
+                            act, tap, wait = "gift box", GIFT_TAP, 1.0
+                        elif scr == "result":
+                            act, tap, wait = "OK", ok_button(fr.image), 3.0
+                        elif scr == "menu" and more and not in_match:
+                            act, tap, wait = "Battle", BATTLE_TAP, 6.0
+                        was = nav.stopped
+                        if act is not None and nav.allow(scr, act):
+                            ctl.tap_frame(*tap)
+                            next_nav, idle_since, warned = now + wait, now, False
+                            print(f"auto-queue: {scr} -> tap {act}", flush=True)
+                            log.write(json.dumps({"event": "nav", "screen": scr, "tap": act, "time": time.time()}) + "\n")
+                            log.flush()
+                        elif nav.stopped and not was:
+                            shot = Path(a.log).with_suffix(f".nav_stop_{int(time.time())}.png")
+                            from PIL import Image
+                            Image.fromarray(fr.image).save(shot)
+                            print(f"auto-queue STOPPED: {nav.stopped}; screen saved to {shot}", flush=True)
+                            log.write(json.dumps({"event": "nav_stopped", "why": nav.stopped, "shot": str(shot),
+                                                  "time": time.time()}) + "\n")
+                            log.flush()
+                        elif now - idle_since > 120 and not warned:
+                            warned = True
+                            print("auto-queue: no battle, menu or result screen for 120 s (popup?) -- waiting", flush=True)
+                    if not r.in_battle:
+                        while not cr_q.empty():                  # results of the battle-log thread (written here: one writer)
+                            ev = cr_q.get()
+                            print(f"battlelog: {ev.get('summary') or ev.get('error')}", flush=True)
+                            log.write(json.dumps({k: v for k, v in ev.items() if k != "summary"}) + "\n")
+                            log.flush()
+                        continue
+                    last_battle = idle_since = now
+                    if not in_match:
+                        nav.match_started()
+                        in_match, towers = True, TowerTracker(my_king_max=MY_KING_FULL, late_start=r.t_sec > LATE_START_S)
+                        pol.new_match()
+                        if bw is not None:
+                            bw.reset()
+                        opp.reset()
+                        if namer is not None:
+                            namer.reset()
+                        spells.reset()
+                        clock.reset()
+                        perc._last_cards = None
+                        perc.reset_towers()
+                        print("match started", flush=True)
+                        log.write(json.dumps({"event": "match_start", "time": time.time()}) + "\n")
+                        standing = (True,) * 6
+                        # review 2026-12-21: the first read of a match used the last match's tower heights and card memory
+                        # and seeded the new tracker's max; read this frame again on the fresh state
+                        r = perc.read(fr.image, standing=standing)
+                        if not r.in_battle:
+                            continue
+                    last_t = r.t_sec
+                    r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
+                    frac, alive = towers.update(r.tower_hp, now)
+                    standing = tuple(alive)
+                    pol.own_fix(r)
+                    renamed = namer.update(r.t_sec, r.units) if namer is not None else []
+                    oe = opp.update(r.t_sec, r.units, open_lanes(frac, alive)) if a.opp_counter else OPP_ELIXIR_PRIOR
+                    sp = spells.update(r.t_sec, r.units, r.tower_hp[:3], my_casts(pol))
+                    bt = barrel_threat(bw, opp, r.t_sec, fr.image, r.units, alive)
+                    led = pol.lead(r)                                   # after the counter / spells: they track measured
+                    n_held = pol.coast(r, hold=a.coast)
+                    n_own = pol.show_own(r)
+                    d = pol.decide(r, frac, alive, oe, barrel=bt)
+                    rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held, "own_shown": n_own, "t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
+                           "decision": d, "opp_cycle": opp.cycle.state(),
+                           "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
+                    if renamed:
+                        rec["renamed"] = renamed                         # [read name, name used]
+                    if d["play"] and not a.dry_run and not fg.official():
+                        rec["foreground_block"] = fg.pkg                 # decided, never tapped: not the official app
+                        pol._pending = []
+                        print(f"t={r.t_sec:.0f} not tapping: foreground {fg.pkg!r}", flush=True)
+                    elif d["play"] and not a.dry_run:
+                        pos = d["hand_pos"]
+                        card_px, cell_px = ctl.play(pos, *d["tap"])
+                        rec.update(card_px=card_px, cell_px=cell_px)
+                        ok = False
+                        t_end = time.monotonic() + a.confirm_s
+                        while time.monotonic() < t_end:
+                            time.sleep(0.1)
+                            f2 = src.latest()
+                            if f2 is None or f2.index == fr.index:
+                                continue
+                            h2, _, _ = perc.read_cards(to_ref(f2.image))
+                            # a played card's slot reads BLANK for ~1.3 s before the next card slides in (auto25 frames,
+                            # 4 plays), so blank is the accept signal; a whole-hand blank read is not (review 2026-12-21)
+                            others = sum(h2[j] is not None for j in range(len(h2)) if j != pos)
+                            if h2[pos] != d["card"] and others >= 2:
+                                ok = True
+                                rec["confirm_hand"] = list(h2)
+                                break
+                        rec["accepted"] = ok
+                        if ok:
+                            pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))
+                            pol.confirm()
+                            if bw is not None and d.get("rule") == "barrel":
+                                bw.answered(r.t_sec)
+                        next_t = time.monotonic() + a.decide_every
+                    elif d["play"]:                                      # dry run: as if the tap took
                         pol.confirm()
                         if bw is not None and d.get("rule") == "barrel":
                             bw.answered(r.t_sec)
-                    next_t = time.monotonic() + a.decide_every
-                elif d["play"]:                                      # dry run: as if the tap took
-                    pol.confirm()
-                    if bw is not None and d.get("rule") == "barrel":
-                        bw.answered(r.t_sec)
-                log.write(json.dumps(rec) + "\n")
-                log.flush()
-                if d["play"]:
-                    print(f"t={r.t_sec:.0f} el={r.elixir} p={d['p_gate']:.2f} PLAY {d['card']} @({d['x']:.2f},"
-                          f"{d['y']:.2f}){'' if a.dry_run else (' ok' if rec.get('accepted') else ' UNCONFIRMED')}",
-                          flush=True)
+                    log.write(json.dumps(rec) + "\n")
+                    log.flush()
+                    if d["play"]:
+                        print(f"t={r.t_sec:.0f} el={r.elixir} p={d['p_gate']:.2f} PLAY {d['card']} @({d['x']:.2f},"
+                              f"{d['y']:.2f}){'' if a.dry_run else (' ok' if rec.get('accepted') else ' UNCONFIRMED')}",
+                              flush=True)
+                except LinkLost as e:                                # keep the match state, open the link again
+                    print(f"phone link lost ({e}); opening it again", flush=True)
+                    log.write(json.dumps({"event": "link_lost", "error": str(e), "time": time.time()}) + "\n")
+                    log.flush()
+                    pol._pending = []
+                    src.reopen(sleep=time.sleep)
+                    print("phone link is back", flush=True)
         except KeyboardInterrupt:
             print("stopped")
         finally:
             if a.save_frames and "saver" in locals() and saver is not None:
                 saver.stop()
                 print(f"saved {saver.n} frames -> {a.save_frames}", flush=True)
-            src.stop()
             log.close()
     return 0
 
@@ -912,7 +1046,8 @@ def main(argv=None) -> int:
                     help="gate threshold (0.65: the setting d256x4 played live up to auto24)")
     ap.add_argument("--decide-every", type=float, default=0.5)
     ap.add_argument("--confirm-s", type=float, default=1.2)
-    ap.add_argument("--end-after-s", type=float, default=8.0)
+    ap.add_argument("--end-after-s", type=float, default=60.0,
+                    help="a match with no timer and no end screen for this long is over")
     ap.add_argument("--matches", type=int, default=1, help="stop after this many matches (0 = run until Ctrl-C)")
     ap.add_argument("--device", default="mi9se_720x1280")
     ap.add_argument("--dry-run", action="store_true", help="decide and log, never tap")

@@ -36,12 +36,24 @@ CLOSE_BOX, CLOSE_TAP = (260, 1050, 460, 1110), (360 / 720, 1078 / 1280)
 STAR_BOX, STAR_AREA, STAR_MIRROR, EDGE_MAX = (230, 170, 491, 430), (600, 9000), 0.7, 12.0
 CHEST_TAP = (360 / 720, 1130 / 1280)
 CHEST_MAX_TAPS = 40                                     # two chests take ~14: past this something else is wrong
+# Second landmarks (2026-12-23, a24-27 frames), so that a popup with a button of the right colour in the right place is
+# not taken for one of our screens: the selected tab of the bottom bar on the main menu (median (77, 111, 145); a popup
+# dims or covers it) and the green "Naughty or Nice?" header of every gift panel (median (62, 122, 35)).
+NAV_BOX, NAV_RGB = (262, 1172, 300, 1198), (77, 111, 145)
+GIFT_HEAD_BOX, GIFT_HEAD_RGB = (60, 352, 660, 366), (62, 122, 35)
+MARK_TOL = 20
 
 
 def _frac(img: np.ndarray, box, test) -> float:
     x0, y0, x1, y1 = box
     p = img[y0:y1, x0:x1].reshape(-1, 3).astype(np.int32)
     return float(test(p).mean()) if p.size else 0.0
+
+
+def _mark(img: np.ndarray, box, rgb) -> bool:
+    """Is the median colour of ``box`` within MARK_TOL of ``rgb``?"""
+    x0, y0, x1, y1 = box
+    return bool(np.all(np.abs(np.median(img[y0:y1, x0:x1].reshape(-1, 3), axis=0) - np.array(rgb)) <= MARK_TOL))
 
 
 def _yellow(p):
@@ -114,16 +126,57 @@ def screen(img: np.ndarray) -> str:
         return "other"
     if _frac(img, STAY_BOX, _green) >= MIN_FRAC and _frac(img, LEAVE_BOX, _red) >= MIN_FRAC:
         return "leave_popup"
-    if _frac(img, NAUGHTY_BOX, _red) >= MIN_FRAC and _frac(img, NICE_BOX, _green) >= MIN_FRAC:
+    gift = _mark(img, GIFT_HEAD_BOX, GIFT_HEAD_RGB)
+    if gift and _frac(img, NAUGHTY_BOX, _red) >= MIN_FRAC and _frac(img, NICE_BOX, _green) >= MIN_FRAC:
         return "gift_pick"
     if chest_screen(img):
         return "chest"
     if ok_button(img) is not None:
         return "result"
-    if _frac(img, CLOSE_BOX, _blue) >= 0.6:
+    if gift and _frac(img, CLOSE_BOX, _blue) >= 0.6:
         return "gift_close"
-    if _frac(img, CLOSE_BOX, _gold) >= 0.6:
+    if gift and _frac(img, CLOSE_BOX, _gold) >= 0.6:
         return "gift_add"
-    if _frac(img, BATTLE_BOX, _yellow) >= MIN_FRAC:
+    if _frac(img, BATTLE_BOX, _yellow) >= MIN_FRAC and _mark(img, NAV_BOX, NAV_RGB):
         return "menu"
     return "other"
+
+
+# Screens that say a match is over (a lost timer alone does not: a reconnect or a notification can hide it).
+END_SCREENS = frozenset({"result", "gift_pick", "gift_close", "gift_add", "leave_popup", "chest", "menu"})
+
+
+class NavGate:
+    """Which auto-queue taps are allowed now. The result and gift screens count only between a match's end and the next
+    main menu (and at the start of a run, which may find one up), and every tap has a cap per match: auto23-27 never
+    needed more than 1 of each (OK once 2), while one stuck screen of auto27 took 41 Close taps. Past a cap all
+    menu taps stop until the next match starts (the operator starts it, or restarts the agent)."""
+
+    CAPS = {"Stay": 3, "Naughty": 2, "Nice": 2, "Close": 3, "Add to tree": 3, "gift box": 1, "OK": 3, "Battle": 4,
+            "open": CHEST_MAX_TAPS}
+    AFTER_MATCH = frozenset({"result", "gift_pick", "gift_close", "gift_add"})
+
+    def __init__(self):
+        self.after_match, self.counts, self.stopped = True, {}, None
+
+    def match_started(self) -> None:
+        self.after_match, self.counts, self.stopped = False, {}, None
+
+    def match_over(self) -> None:
+        self.after_match, self.counts = True, {}
+
+    def done(self, act: str) -> bool:
+        """Has ``act`` reached its cap?"""
+        return self.counts.get(act, 0) >= self.CAPS[act]
+
+    def allow(self, scr: str, act: str) -> bool:
+        """May the agent tap ``act`` on screen ``scr`` now? Counts it if so; sets ``stopped`` when a cap is hit."""
+        if self.stopped or (scr in self.AFTER_MATCH and not self.after_match):
+            return False
+        if self.done(act):
+            self.stopped = f"{act} tapped {self.CAPS[act]} times on {scr!r}"
+            return False
+        if scr == "menu":
+            self.after_match = False
+        self.counts[act] = self.counts.get(act, 0) + 1
+        return True

@@ -19,6 +19,10 @@ import numpy as np
 from .scrcpy_link import MediaPacket, ScrcpyLink, Session
 
 
+class LinkLost(RuntimeError):
+    """The video or control connection to the phone broke (socket closed, decode error, dead server)."""
+
+
 @dataclass(frozen=True)
 class Frame:
     image: np.ndarray        # H x W x 3 uint8 (RGB), or H x W for gray
@@ -108,7 +112,7 @@ class FrameSource:
 
     def _check(self) -> None:
         if self._error is not None:
-            raise RuntimeError("scrcpy frame reader failed") from self._error
+            raise LinkLost("scrcpy frame reader failed") from self._error
 
     def latest(self) -> Optional[Frame]:
         with self._cond:
@@ -127,3 +131,68 @@ class FrameSource:
                 if left <= 0:
                     return None
                 self._cond.wait(left)
+
+
+class PhoneLink:
+    """A ScrcpyLink and its FrameSource that can be opened again in place, so that a broken stream does not end the
+    agent (or lose its match state). ``make_link()`` -> an unopened link, ``make_source(link)`` -> an unstarted source."""
+
+    def __init__(self, make_link, make_source=FrameSource):
+        self.make_link, self.make_source = make_link, make_source
+        self.link = self.src = None
+
+    def open(self) -> "PhoneLink":
+        self.link = self.make_link().open()
+        self.src = self.make_source(self.link).start()
+        return self
+
+    def close(self) -> None:
+        src, link, self.src, self.link = self.src, self.link, None, None
+        if src is not None:
+            src.stop()
+        if link is not None:
+            link.close()
+
+    def reopen(self, tries: int = 10, wait_s: float = 3.0, sleep=time.sleep) -> None:
+        """Close and open again; LinkLost after ``tries`` failures."""
+        err: Optional[BaseException] = None
+        for _ in range(tries):
+            try:
+                self.close()
+                self.open()
+                if self.wait_newer(0, timeout=10) is not None:
+                    return
+                err = TimeoutError("no frame within 10 s")
+            except Exception as e:  # noqa: BLE001 -- adb, socket and server errors alike: try again
+                err = e
+            sleep(wait_s)
+        raise LinkLost(f"phone link not back after {tries} tries: {err}") from err
+
+    def _source(self) -> FrameSource:
+        if self.src is None:
+            raise LinkLost("the phone link is closed")
+        return self.src
+
+    def latest(self) -> Optional[Frame]:
+        return self._source().latest()
+
+    def wait_newer(self, than_index: int, timeout: float) -> Optional[Frame]:
+        return self._source().wait_newer(than_index, timeout)
+
+    @property
+    def stream_size(self) -> Optional[tuple[int, int]]:
+        return None if self.src is None else self.src.stream_size
+
+    def send(self, msg: bytes) -> None:
+        if self.link is None:
+            raise LinkLost("the phone link is closed")
+        try:
+            self.link.send(msg)
+        except OSError as e:
+            raise LinkLost("scrcpy control socket failed") from e
+
+    def __enter__(self) -> "PhoneLink":
+        return self.open()
+
+    def __exit__(self, *exc) -> None:
+        self.close()
