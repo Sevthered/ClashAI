@@ -24,14 +24,17 @@ the state by playing the match again in RoyaleSim and records what ``pipeline.da
 
 Replay rules (the deal and the card mapping are RoyaleImitate's, MIT: ``royaleimitate.replays.match_plan``):
 
-* the deal: an unshuffled order under which every play was in hand (``deal_order``); no order -> skipped;
+* the deal: an order under which every play was in hand; no order -> skipped;
 * each card is played at its recorded tick in the dataset's absolute world units (1,000 per tile, the team side at
   low y -- the same frame as the engine, so no flip); a play the engine refuses for elixir is retried every tick
   for up to ``elixir_slack`` ticks (the real and simulated elixir drift a little), any other refusal skips the match;
 * real card and tower levels are loaded (``reset(levels=)``); decked evolutions and heroes are loaded
   (``forms_mode`` "deck"; a form this RoyaleSim build refuses falls back to the base card, listed in
   ``meta.form_fallbacks``). Measured on 400 matches: crowns agreement 55.0% -> 56.8%, tower-HP error 1031 -> 941.
-  Ability presses are not replayed;
+* ability presses are replayed (2026-12-23): at the recorded tick the first ready button of that side is pressed (the
+  dataset does not say which hero), retried for ``PRESS_SLACK`` ticks. Without them 89% of matches missed ~3 presses;
+  with them crowns agreed in 67.4% of 919 matches against 58.4%;
+* the opening hand is a random valid deal (``random_deal``): the first valid one put every evolution and hero in hand;
 * crown towers other than the Princess are skipped (the stock engine only fields the Princess);
 * the engine's match can END before the real one (its crowns differ at 3:00, so no overtime): the record keeps the
   part that was replayed, and ``resim.plays_not_replayed`` says how many plays were left.
@@ -44,8 +47,10 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import itertools
 import json
 import multiprocessing as mp
+import random
 import sys
 import time
 from collections import Counter, deque
@@ -59,6 +64,7 @@ REPO = Path(__file__).resolve().parents[1]
 DATA = REPO / "data" / "il_replay_1115"
 RECORD_EVERY = 20
 ELIXIR_SLACK = 40
+PRESS_SLACK = 20
 NOT_ENOUGH_ELIXIR = 13                # royale_env.NOT_ENOUGH_ELIXIR (not imported: that module needs the engine)
 PRINCESS = "tower-princess"
 _FORM_TAG = {"-ev1": "@evolution", "-hero": "@hero"}     # dataset card-key suffix -> RoyaleSelfPlayEnv deck-name suffix
@@ -111,8 +117,51 @@ def side_facts(payload: dict) -> dict[int, dict[str, Any]]:
         tower = player.get("tower_card") or {}
         out[side] = {"levels": levels, "forms": forms, "form_of": form_of, "tower": tower.get("card_key", PRINCESS),
                      "tower_level": int(tower.get("level") or 11), "crowns": int(block.get("crowns", 0)),
-                     "tower_hp": dict(player.get("source_final_tower_hp") or {})}
+                     "tower_hp": final_tower_hp(player)}
     return out
+
+
+def final_tower_hp(player: dict) -> dict[str, int]:
+    """Real final tower HP as {king, princess0, princess1, total}: IL_Replay_1115 calls it ``source_final_tower_hp``, the
+    parent dataset ``final_tower_hitpoints`` with ``princess_left`` / ``princess_right`` (review 2026-12-22: only the
+    first was read, so 216,750 records had none)."""
+    hp = dict(player.get("source_final_tower_hp") or player.get("final_tower_hitpoints") or {})
+    for old, new in (("princess_left", "princess0"), ("princess_right", "princess1")):
+        if old in hp:
+            hp[new] = hp.pop(old)
+    return hp
+
+
+def presses(payload: dict) -> list[tuple[int, int]]:
+    """Every ability press as (tick, side), in time order."""
+    return sorted((int(e["replay_tick_20hz"]), 0 if e["side"] == "team" else 1)
+                  for e in payload["events"] if e["kind"] == "activate_ability")
+
+
+def random_deal(deck: list[str], plays: list[str], rng: random.Random) -> Optional[list[str]]:
+    """A uniformly random order of ``deck`` (4 in hand, 4 queued) under which every card of ``plays`` is in hand when
+    played, or None."""
+    orders = [(h, q) for h in itertools.combinations(deck, 4)
+              for q in itertools.permutations([c for c in deck if c not in h])]
+    rng.shuffle(orders)
+    for hand, queue in orders:
+        held, waiting = set(hand), deque(queue)
+        for card in plays:
+            if card not in held:
+                break
+            held.remove(card)
+            waiting.append(card)
+            held.add(waiting.popleft())
+        else:
+            return [*hand, *queue]
+    return None
+
+
+def redeal(plan, seed: int):
+    """``plan`` with each side's deal replaced by a random valid one (deterministic in the replay tag and ``seed``)."""
+    rng = random.Random(f"{plan.tag}:{seed}")
+    decks = tuple(random_deal(sorted(plan.decks[s]), [p.card for p in plan.plays[s]], rng) for s in (0, 1))
+    return plan._replace(decks=decks)
 
 
 def deck_matches(names: Iterable[str], deck: Deck) -> bool:
@@ -179,10 +228,12 @@ def _tower_hp(raw: dict, side: int) -> dict[str, int]:
 
 
 def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_EVERY,
-          elixir_slack: int = ELIXIR_SLACK, tick_offset: int = 0) -> dict | str:
+          elixir_slack: int = ELIXIR_SLACK, tick_offset: int = 0,
+          press: Iterable[tuple[int, int]] = (), real_seconds: Optional[float] = None) -> dict | str:
     """Replay one ``royaleimitate.replays.MatchPlan`` in ``env`` (a ``RoyaleSelfPlayEnv`` with ``warmup_ticks=0``).
     ``tick_offset`` is added to every recorded play tick (RoyaleSim deploys at once; if the dataset's tick is the tap,
-    the real card landed later). Returns the corpus record, or why the match could not be replayed."""
+    the real card landed later). ``press``: ability presses (tick, side). ``real_seconds``: the real match length, kept
+    in ``expected``. Returns the corpus record, or why the match could not be replayed."""
     if tick_offset:
         plan = plan._replace(plays=tuple([p._replace(tick=max(0, p.tick + tick_offset)) for p in seat]
                                          for seat in plan.plays))
@@ -199,12 +250,25 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
     pending = [deque(plan.plays[0]), deque(plan.plays[1])]
     frames, play_frames, log = [], [], []
     next_frame, retries = 0, 0
+    to_press = deque((t + tick_offset, s) for t, s in press)
+    pressed, press_missed = [], 0
     while not env.done:
         t = env.tick
         if t >= next_frame:
             frames.append(to_frame(env.raw()))
             next_frame = t - (t % record_every) + record_every
         retrying = False
+        while to_press and to_press[0][0] <= t:
+            due_t, side = to_press[0]
+            button = env.ready_button(side)
+            if button is not None and env.eng.act(side=side, ability_button=button)["accepted"]:
+                pressed.append([side, t, due_t, button])
+            elif t - due_t < PRESS_SLACK:
+                retrying = True
+                break
+            else:
+                press_missed += 1
+            to_press.popleft()
         for side in (0, 1):
             q = pending[side]
             if not q or q[0].tick > t:
@@ -230,7 +294,7 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
             else:
                 return f"play refused (code {r['result_code']})"
         # next stop: the next frame, the next due play, or one tick while a play waits for elixir
-        due = [q[0].tick for q in pending if q]
+        due = [q[0].tick for q in pending if q] + ([to_press[0][0]] if to_press else [])
         stop = min([next_frame] + [max(d, t + 1) for d in due])
         env.advance_to(t + 1 if retrying else stop)
     # The engine's match can end before the real one did (different crowns at 3:00 -> no overtime): the plays left
@@ -242,13 +306,14 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
         "tag": plan.tag, "source": "IL_Replay_1115", "record_every": record_every,
         "final_decks": {str(s): _decked_names(env, plan.decks[s], s) for s in (0, 1)},
         "levels": levels,
-        "frames": frames, "play_frames": play_frames, "log": log,
+        "frames": frames, "play_frames": play_frames, "log": log, "presses": pressed,
         "expected": {"crowns_by_side": {str(s): facts[s]["crowns"] for s in (0, 1)},
-                     "tower_hp_by_side": {str(s): facts[s]["tower_hp"] for s in (0, 1)}},
+                     "tower_hp_by_side": {str(s): facts[s]["tower_hp"] for s in (0, 1)},
+                     "seconds": real_seconds},
         "resim": {"crowns_by_side": {str(s): int(st.players[s].crowns) for s in (0, 1)},
                   "tower_hp_by_side": {str(s): _tower_hp(end, s) for s in (0, 1)},
                   "end_tick": int(env.tick), "elixir_retries": retries, "seed": seed,
-                  "plays_not_replayed": left, "tick_offset": tick_offset},
+                  "plays_not_replayed": left, "presses_missed": press_missed + len(to_press), "tick_offset": tick_offset},
         "meta": {"forms_mode": getattr(env, "forms_mode", "base"), "decked_forms": {str(s): facts[s]["forms"] for s in (0, 1)},
                  "form_fallbacks": [list(f) for f in (getattr(env, "form_fallbacks", None) or [])]},
     }
@@ -299,7 +364,8 @@ def _work(job: tuple[int, dict, Optional[str], str]) -> tuple[str, Optional[dict
     done = Path(out) / f"replay_{plan.tag}.json"
     if done.is_file() or done.with_name(done.name + ".gz").is_file():
         return "already written", None                      # resume: an earlier run wrote it
-    rec = resim(env, plan, side_facts(payload), seed=index)
+    rec = resim(env, redeal(plan, 0), side_facts(payload), seed=index, press=presses(payload),
+                real_seconds=float(payload["replay"]["duration"]["timeline_seconds"]))
     if isinstance(rec, str):
         return rec, None
     agr = agreement(rec)

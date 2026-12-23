@@ -145,6 +145,44 @@ def test_final_decks_carry_the_loaded_forms(env):
     assert DS.deck_sides(rec, load_deck("xbow30")) == [0]
 
 
+def test_both_datasets_final_tower_hp_is_read():
+    """Review 2026-12-22: the parent dataset's field has another name, so 216,750 records had no real tower HP."""
+    old = {"source_final_tower_hp": {"king": 1, "princess0": 2, "princess1": 3, "total": 6}}
+    parent = {"final_tower_hitpoints": {"king": 1, "princess_left": 2, "princess_right": 3, "total": 6}}
+    assert R.final_tower_hp(old) == R.final_tower_hp(parent) == {"king": 1, "princess0": 2, "princess1": 3, "total": 6}
+    assert R.final_tower_hp({}) == {}
+
+
+def test_a_random_deal_is_valid_and_not_always_the_first():
+    import random
+    deck, plays = list("abcdefgh"), ["c", "e", "a", "h", "c"]
+    deals = [R.random_deal(deck, plays, random.Random(i)) for i in range(60)]
+    for d in deals:
+        held, queue = set(d[:4]), d[4:]
+        for c in plays:
+            assert c in held
+            held.remove(c)
+            queue.append(c)
+            held.add(queue.pop(0))
+    assert 0.2 < sum("b" in d[:4] for d in deals) / 60 < 0.8       # b is never played: in the hand about half the time
+    assert R.random_deal(deck, ["a", "a"], random.Random(0)) is None
+
+
+def test_ability_presses_are_replayed(env):
+    """A hero Knight's button is pressed at the recorded tick once he stands; a press with no hero is counted."""
+    catalogue = frozenset(c.name for c in env.core.cards())
+    payload = _payload([_event(0, 120, "team", "knight", 9000, 12000)])
+    payload["battle"]["team"]["players"][0]["deck"] = [
+        {"card_key": c + ("-hero" if c == "knight" else ""), "level": 11} for c in ICEBOW]
+    payload["events"] += [{"source_index": 5, "replay_tick_20hz": t, "side": side, "kind": "activate_ability"}
+                          for t, side in ((300, "team"), (320, "opponent"))]
+    plan = R.redeal(match_plan(payload, catalogue), 0)
+    rec = R.resim(env, plan, R.side_facts(payload), press=R.presses(payload), real_seconds=180.0)
+    assert not isinstance(rec, str), rec
+    assert [(s, due) for s, _, due, _ in rec["presses"]] == [(0, 300)] and rec["resim"]["presses_missed"] == 1
+    assert rec["expected"]["seconds"] == 180.0 and [e["card"] for e in rec["log"]] == ["knight"]
+
+
 def test_deck_matching_uses_base_keys():
     deck = load_deck("icebow")
     names = ["Tornado", "Tesla", "IceWizard", "Xbow", "Rocket", "Knight", "Log", "Skeletons"]

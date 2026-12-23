@@ -879,6 +879,11 @@ class RoyaleSelfPlayEnv(RoyalePoolEnv):
         """"""
         return self.eng.act(side=side, deck_index=deck_index, x=x, y=y)
 
+    def ready_button(self, side: int) -> Optional[int]:
+        """The first ability button of ``side`` the engine would accept now, or None."""
+        return next((b for b in range(len(self.core.state().players[side].abilities))
+                     if self.core.check_deploy(DeployCommand(side, HAND_SIZE + b, 0, 0)) == DeployStatus.OK), None)
+
     def advance_to(self, tick: int) -> dict:
         self._advance_to(min(int(tick), self.tail_cap))
         return self.raw()
