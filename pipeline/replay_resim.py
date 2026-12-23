@@ -229,11 +229,13 @@ def _tower_hp(raw: dict, side: int) -> dict[str, int]:
 
 def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_EVERY,
           elixir_slack: int = ELIXIR_SLACK, tick_offset: int = 0,
-          press: Iterable[tuple[int, int]] = (), real_seconds: Optional[float] = None) -> dict | str:
+          press: Iterable[tuple[int, int]] = (), real_seconds: Optional[float] = None,
+          data_i: Optional[int] = None) -> dict | str:
     """Replay one ``royaleimitate.replays.MatchPlan`` in ``env`` (a ``RoyaleSelfPlayEnv`` with ``warmup_ticks=0``).
     ``tick_offset`` is added to every recorded play tick (RoyaleSim deploys at once; if the dataset's tick is the tap,
-    the real card landed later). ``press``: ability presses (tick, side). ``real_seconds``: the real match length, kept
-    in ``expected``. Returns the corpus record, or why the match could not be replayed."""
+    the real card landed later). ``press``: ability presses (tick, side). ``real_seconds``: the real match length and
+    ``data_i``: the page's side index (0: princess0 is the left tower in engine x, 1: the right one, when both stand), both
+    kept in ``expected``. Returns the corpus record, or why the match could not be replayed."""
     if tick_offset:
         plan = plan._replace(plays=tuple([p._replace(tick=max(0, p.tick + tick_offset)) for p in seat]
                                          for seat in plan.plays))
@@ -309,7 +311,7 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
         "frames": frames, "play_frames": play_frames, "log": log, "presses": pressed,
         "expected": {"crowns_by_side": {str(s): facts[s]["crowns"] for s in (0, 1)},
                      "tower_hp_by_side": {str(s): facts[s]["tower_hp"] for s in (0, 1)},
-                     "seconds": real_seconds},
+                     "seconds": real_seconds, "data_i": data_i},
         "resim": {"crowns_by_side": {str(s): int(st.players[s].crowns) for s in (0, 1)},
                   "tower_hp_by_side": {str(s): _tower_hp(end, s) for s in (0, 1)},
                   "end_tick": int(env.tick), "elixir_retries": retries, "seed": seed,
@@ -365,7 +367,8 @@ def _work(job: tuple[int, dict, Optional[str], str]) -> tuple[str, Optional[dict
     if done.is_file() or done.with_name(done.name + ".gz").is_file():
         return "already written", None                      # resume: an earlier run wrote it
     rec = resim(env, redeal(plan, 0), side_facts(payload), seed=index, press=presses(payload),
-                real_seconds=float(payload["replay"]["duration"]["timeline_seconds"]))
+                real_seconds=float(payload["replay"]["duration"]["timeline_seconds"]),
+                data_i=next((e["source_fields"].get("data_i") for e in payload["events"] if e["kind"] == "play_card"), None))
     if isinstance(rec, str):
         return rec, None
     agr = agreement(rec)
