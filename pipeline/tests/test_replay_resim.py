@@ -155,7 +155,7 @@ def test_both_datasets_final_tower_hp_is_read():
 
 def test_a_random_deal_is_valid_and_not_always_the_first():
     import random
-    deck, plays = list("abcdefgh"), ["c", "e", "a", "h", "c"]
+    deck, plays = list("abcdefgh"), ["c", "e", "a", "h", "d", "c"]
     deals = [R.random_deal(deck, plays, random.Random(i)) for i in range(60)]
     for d in deals:
         held, queue = set(d[:4]), d[4:]
