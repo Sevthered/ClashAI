@@ -521,11 +521,14 @@ class LivePolicy:
             for c in (G.WIN_ANSWERS_AIR if wth.air else G.WIN_ANSWERS_GROUND):
                 wans[self.slot_of_bab[c]] = True
         my_tesla = any(u.side == 0 and u.bab == "tesla" and u.y * 32 >= G.MY_HALF_Y for u in reads.units)
-        barrel_slot = None
+        barrel_slot, log_held = None, False
         if barrel is not None:                           # the Log waits for its cast time (barrel.LOG_AFTER_LAUNCH_S)
             log_s, es_s = self.slot_of_bab["the_log"], self.slot_of_bab["electro_spirit"]
             if allowed[log_s]:
                 barrel_slot = log_s if t_now >= getattr(barrel, "cast_at", 0.0) else None
+                if barrel_slot is None:                  # kept for the barrel, not the model's to spend (owner 2026-12-23)
+                    allowed = allowed.copy()
+                    allowed[log_s], log_held = False, True
             elif allowed[es_s]:
                 barrel_slot = es_s
         if self.threat_guard and threat is not None and self.siege.should_force(t_now) and (allowed & answer).any():
@@ -575,7 +578,7 @@ class LivePolicy:
             d = dict(d, why="elixir_unread")
         d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2),
                  **({"log_guard_blocked_cell": guarded} if guarded is not None else {}),
-                 **({"rule": rule} if rule else {}),
+                 **({"rule": rule} if rule else {}), **({"log_held": True} if log_held else {}),
                  **({"threat": [round(v, 2) for v in threat]} if threat is not None else {}),
                  **({"wincon": [wth.name, round(wth.x, 2), round(wth.y, 2)]} if wth is not None else {}))
         if d["play"]:
