@@ -13,7 +13,7 @@ A fight (all tiles in our own frame: column from the left, row from our back lin
     tower_level, tower_hp   our princesses' level; our [king, left, right] HP now, 0 = fallen
     foe_towers [1, 1, 0]    (optional) their king / left / right still standing, sides as WE see them: a fallen princess opens her pocket to us
     fall                    (optional) added to the damage for a princess we lose, five times that for the king
-    both                    (optional) answer [what our towers lose, what theirs lose] instead (no ``fall``)
+    both                    (optional) answer [what our towers lose (with ``fall``), what theirs lose]
     strict                  (optional) null when a play is refused or a troop lands elsewhere than asked, instead of playing on without it
     own [[card, x, y], ..]  our bodies already on the board
     plays [[card, x, y, tick], ..]   our plays, landing at that tick
@@ -66,6 +66,13 @@ class Arena:
         self.decode = msgspec.json.Decoder(_State).decode
         self.k_of_slot = self.engine.slot_of_k[0]                     # tower_hp goes in in the engine's own order
 
+    def body(self, name: str, x: float, y: float, share: float, level: int):
+        """An enemy body as the engine takes it; None when it has no such body. Champions start at level 11."""
+        for lv in (level, 11):
+            try: return (name, 1, int(x * TILE), int(y * TILE), self.body_hp(name, lv, share), lv, 0)
+            except ValueError: pass
+        return None
+
     def body_hp(self, body: str, level: int, share: float) -> int:
         """HP for ``share`` of a body's full HP (-1, the engine's "full", for 1)."""
         if share >= 1: return -1
@@ -95,7 +102,7 @@ class Arena:
                 b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good + [s], **setup); good.append(s)
             except ValueError:
                 pass
-        foes = [(n, 1, int(x * TILE), int(y * TILE), self.body_hp(n, f["enemy_level"], share), f["enemy_level"], 0) for n, x, y, share in f.get("foes", ())]
+        foes = [q for q in (self.body(n, x, y, share, f["enemy_level"]) for n, x, y, share in f.get("foes", ())) if q is not None]
         if foes:
             stand = []
             for s in foes:                                             # as for our own: what the engine refuses is left out
@@ -122,8 +129,8 @@ class Arena:
             if any(p > 0 >= q for p, q in zip(before, after)): break                      # a standing tower fell
             if not s.spells and not s.projectiles and not any(e.team == 1 and e.slot < 0 for e in s.entities): break
         lost = sum(before) - sum(max(q, 0) for q in after)
-        if f.get("both"): return [lost, theirs - sum(max(q, 0) for q in self.state().players[1].tower_hp)]
-        return lost + int(f.get("fall", 0)) * sum((5 if s == 0 else 1) for s, (p, q) in enumerate(zip(before, after)) if p > 0 >= q)
+        lost += int(f.get("fall", 0)) * sum((5 if s == 0 else 1) for s, (p, q) in enumerate(zip(before, after)) if p > 0 >= q)
+        return [lost, theirs - sum(max(q, 0) for q in self.state().players[1].tower_hp)] if f.get("both") else lost
 
 
 _ARENA = None

@@ -235,3 +235,73 @@ def test_a_check_that_can_only_log_taps_first_and_a_dead_simulator_is_reported(m
     plays = [e for e in ev if e.get("decision", {}).get("play")]
     assert plays[0]["defence"]["would_swap"] and not plays[0]["defence"]["acted"] and plays[0]["decision"]["card"] == "knight"
     off = [e for e in ev if e.get("event") == "defence_off"]; assert len(off) == 1 and off[0]["error"] == "died"
+
+
+# ---------------------------------------------------------------- full boards
+CROWD = [U("witch", 1, 4.0, 16.0), U("barbarian", 1, 5.0, 12.0), U("bat", 1, 9.0, 24.0, held=True), U("archer", 0, 6.0, 9.0)]
+
+
+def board(loss, mode="on", asked=None, **k):
+    """``loss``: our card -> (what we lose, what they lose)."""
+    def ask(fights, timeout):
+        if asked is not None: asked.append(fights)
+        inv = {v: k for k, v in D.SIM_CARD.items()}
+        return [list(loss[inv[f["plays"][0][0]]]) for f in fights]
+    c = D.DefenceCheck(ask, mode=mode, scope="board", **k); c.new_match(); return c
+
+
+BL = dict(knight=(1500, 0), tesla=(600, 0), archers=(700, 0), x_bow=(0, 0))
+
+
+def test_a_crowded_board_is_put_down_as_read():
+    asked = []; c = seen(board(BL, asked=asked), CROWD, frac=(1, .5, 1, 1, 1, 1), alive=(True, True, True, True, False, True)); assert c.may_act
+    opt, rec = c.review(10.0, KNIGHT, lambda: OPTS); f = asked[0][0]
+    assert f["enemy"] is None and f["foes"] == [["Witch", 4.0, 16.0, D.FOE_HP], ["Barbarian", 5.0, 12.0, D.FOE_HP], ["Bat", 9.0, 24.0, D.FOE_HP]]      # the one carried through a lost read too
+    assert f["own"] == [["Archer", 6.0, 9.0]] and f["tower_hp"] == [4824, 1267, 2534] and f["foe_towers"] == [1, 0, 1] and f["until"] == 200 and f["both"]
+    assert f["plays"] == [["Knight", 3.5, 13.5, 6]] and {p["plays"][0][3] for p in asked[1]} == {1, 11}
+    assert opt["card"] == "archers" and rec["acted"] and rec["attack"] == "board"                    # X-Bow saves 1500 for 3 elixir more (900), Tesla 900 for 1 (300): both less than 800 for none
+
+
+def test_damage_we_deal_counts_half():
+    go = lambda deal: seen(board(dict(BL, knight=(1500, deal), tesla=(3000, 0), x_bow=(3000, 0))), CROWD).review(10.0, KNIGHT, lambda: OPTS)[0]
+    assert go(900)["card"] == "archers" and go(1100) is None                                         # 800 less taken against 450 / 550 less dealt
+
+
+def test_when_the_board_is_not_looked_at():
+    none = (None, None)
+    for units in ([], [U("witch", 1, 4, 24)], [U("bomb", 1, 4, 10)], [U("archer", 0, 4, 10)]): assert seen(board(BL), units).review(10.0, KNIGHT, lambda: OPTS) == none and not seen(board(BL), units).may_act
+    c = seen(board(BL), CROWD)
+    assert c.review(10.0, dict(KNIGHT, card="x_bow"), lambda: OPTS) == none and c.review(10.0, dict(KNIGHT, play=False), lambda: OPTS) == none and c.review(10.0, dict(KNIGHT, rule="barrel"), lambda: OPTS) == none
+    weak = [N(bab="witch", side=1, x=.2, y=.6, held=False, score=.3)]; assert seen(board(BL), weak).review(10.0, KNIGHT, lambda: OPTS) == none
+    assert not seen(board(BL, mode="shadow"), CROWD).may_act                                         # the caller taps first
+
+
+def test_a_lone_hog_keeps_its_own_check_and_later_plays_get_the_board():
+    asked = []; c = board(BL, asked=asked); c.ask = lambda f, t: (asked.append(f), [951 if x["plays"][0][0] == "Knight" else 0 for x in f] if f[0]["enemy"] else [[0, 0]] * len(f))[1]
+    seen(c); c.review(10.0, KNIGHT, lambda: OPTS); assert asked[0][0]["enemy"] == "HogRider"
+    c.played(); asked.clear(); c.watch(10.5, HOG, FULL, UP); c.review(10.5, KNIGHT, lambda: OPTS); assert asked[0][0]["enemy"] is None
+    asked.clear(); seen(c, [U("prince", 1, 3.5, 17.6)], t=30.0); c.review(30.0, KNIGHT, lambda: OPTS); assert asked[0][0]["enemy"] is None      # not a tested lone attacker: the board
+
+
+def test_the_coin():
+    for v, acts in ((.2, True), (.8, False)):
+        opt, rec = seen(board(BL, mode="coin", toss=lambda: v), CROWD).review(10.0, KNIGHT, lambda: OPTS)
+        assert (opt is not None) == acts == rec["acted"] == rec["coin"] and rec["would_swap"]
+    _, rec = seen(board(dict(BL, knight=(0, 0)), mode="coin"), CROWD).review(10.0, KNIGHT, lambda: OPTS); assert "coin" not in rec          # no swap, no toss
+
+
+def test_every_body_the_reader_can_say_is_known_to_the_simulator(sim):
+    from pipeline.live.perception import detector_units
+    assert set(detector_units()) - set(D.FOE_BODY) <= {"bomb", "elixir_collector", "giant_snowball", "goblin_drill", "goblinstein", "goblinstein_doctor", "boss_bandit", "archer_queen", "suspicious_bush"}
+    base = sim(enemy=None, at=None, foes=[], until=20)
+    assert base == 0
+    for body in sorted(set(D.FOE_BODY.values())):
+        v = sim(enemy=None, at=None, enemy_level=10, foes=[[body, 3.5, 12.0, .7]], until=400, both=True)
+        assert v is not None and len(v) == 2, body
+
+
+def test_a_real_crowd_and_what_stops_it(sim):
+    crowd = dict(enemy=None, at=None, enemy_level=10, foes=[["Barbarian", 3.0 + k, 13.0, .7] for k in range(4)], until=200, both=True)
+    alone, fireball = sim(**crowd), sim(**crowd, plays=[["Fireball", 4.5, 12.0, 6]])
+    assert alone[0] > 500 and fireball[0] < alone[0] / 2
+    assert sim(**crowd, foe_towers=[1, 1, 1], fall=500, tower_hp=[4824, 100, 2534])[0] >= 600        # the fall counts here too

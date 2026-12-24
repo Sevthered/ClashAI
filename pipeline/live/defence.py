@@ -6,12 +6,19 @@ loses at least ``GAIN`` less tower damage. No answer in time, a dead simulator, 
 Why and how well (research/2026-12-24-review/README.md): offline it cut the damage of a lone attack by about half. The simulator's verdict matches live damage for the four
 ``TESTED`` attackers (rank correlation 0.6); for others it is right on average but weak case by case (0.2), so those are only logged (``acts`` false).
 
-Modes: ``off``; ``shadow`` = compute and log, never act; ``on``; ``alternate`` = on in odd matches, shadow in even ones (same opponents' pool, so damage can be compared)."""
+Two looks at a play. ``lone``: the first answer to a lone attack, played out from the moment the enemy card went down. ``board`` (scope ``board``): any other play while an enemy
+is on our side: every body the reader sees is put down and the next ``H_S`` seconds are played (research/2026-12-25-full-board/README.md: 1,484 real plays; when the
+simulator calls our play a poor choice we really lose more, 0.33 live HP a simulated one [0.13, 0.57] with two or more enemy cards on the board). It overstates damage about
+threefold, so there everything is priced in ITS HP: 300 is worth about 100. An X-Bow of the model is never overruled there: ten seconds cannot value a siege.
+
+Modes: ``off``; ``shadow`` = compute and log, never act; ``on``; ``alternate`` = on in odd matches, shadow in even ones (same opponents' pool, so damage can be compared); ``coin`` = every swap is played or only logged on the toss of a coin: the damage after played and
+unplayed swaps then differs by the swap alone."""
 from __future__ import annotations
 
 import json
 import os
 import queue
+import random
 import subprocess
 import threading
 import time
@@ -35,12 +42,28 @@ LOGGED = {"mega_knight": ("MegaKnight", 10), "prince": ("Prince", 10), "minipekk
 COMPANY_S = 1.2                                      # an enemy seen this recently (or carried through a lost read) is still there: the attack is not alone
 FALL = 1500                                          # what losing a princess is worth beyond her HP (a judgement: a crown, and her lane opens); the king five times that
 HUNG_S = 5.0                                         # a question unanswered this long: the simulator is stuck, and is ended
+# every body name the reader can say -> the engine's
+FOE_BODY = dict(archer="Archer", balloon="Balloon", bandit="Assassin", barbarian="Barbarian", barbarian_hut="BarbarianHut", bat="Bat", battle_healer="BattleHealer", battle_ram="BattleRam", bomb_tower="BombTower", bomber="Bomber",
+            bowler="Bowler", brawler="GoblinBrawler", cannon="Cannon", cannon_cart="MovingCannon", dark_prince="DarkPrince", dart_goblin="BlowdartGoblin", electro_dragon="ElectroDragon", electro_giant="ElectroGiant", electro_spirit="ElectroSpirit",
+            electro_wizard="ElectroWizard", elite_barbarian="AngryBarbarian", elixir_golem_large="ElixirGolem1", elixir_golem_medium="ElixirGolem2", elixir_golem_small="ElixirGolem4", executioner="AxeMan", fire_spirit="FireSpirits",
+            firecracker="Firecracker", fisherman="Fisherman", flying_machine="DartBarrell", furnace="Furnace_rework", giant="Giant", giant_skeleton="GiantSkeleton", goblin="Goblin_Stab", goblin_cage="GoblinCage", goblin_hut="GoblinHut_Rework", golden_knight="GoldenKnight",
+            golem="Golem", golemite="Golemite", guard="SkeletonWarrior", heal_spirit="HealSpirit", hog="VoodooHog", hog_rider="HogRider", baby_dragon="BabyDragon", hunter="Hunter", ice_golem="IceGolemite", ice_spirit="IceSpirits", ice_wizard="IceWizard",
+            inferno_dragon="InfernoDragon", inferno_tower="InfernoTower", knight="Knight", lava_hound="LavaHound", lava_pup="LavaPups", little_prince="LittlePrince", lumberjack="RageBarbarian", magic_archer="EliteArcher", mega_knight="MegaKnight", mega_minion="MegaMinion",
+            mighty_miner="MightyMiner", miner="Miner", minion="Minions", minipekka="MiniPekka", monk="Monk", mortar="Mortar", mother_witch="WitchMother", musketeer="Musketeer", night_witch="DarkWitch", pekka="Pekka", phoenix_egg="PhoenixEgg", phoenix_large="Phoenix",
+            phoenix_small="PhoenixNoRespawn", prince="Prince", princess="Princess", ram_rider="Ram", rascal_boy="RascalBoy", rascal_girl="RascalGirl", royal_ghost="Ghost", royal_giant="RoyalGiant", royal_guardian="ChampionGuard", royal_hog="RoyalHog", royal_recruit="Recruit",
+            skeleton="Skeleton", skeleton_dragon="SkeletonDragon", skeleton_king="SkeletonKing", sparky="ZapMachine", spear_goblin="SpearGoblin", tesla="Tesla", tombstone="Tombstone", valkyrie="Valkyrie", wall_breaker="Wallbreaker", witch="Witch", wizard="Wizard", x_bow="Xbow",
+            zappy="MiniZapMachine", berserker="Berserker", goblin_demolisher="GoblinDemolisher", goblin_giant="GoblinGiant", goblin_machine="GoblinMachine", rune_giant="GiantBuffer", skeleton_barrel="SkeletonBalloon", spirit_empress="MergeMaiden_Normal", spirit_empress_mounted="MergeMaiden_Mounted")
 GAP_S, ROWS, FIRST_S = 6.0, (16.4, 18.7), 2.1        # a fresh sight at the river's edge (rows from our back line); the first answer within this long of it
 LAG_S = 1.8                                          # decision -> landing, counted from the enemy's first sight (lag_check.py, sim_v_live.py)
 GAIN, JITTER = 300.0, 5                              # damage that must be saved to overrule; ticks early / late
 ELIXIR = 100.0                                       # ... and this much more for every elixir the other card costs extra (a judgement, not a measurement: the X-Bow is
 #                                                      also our attack, and most towers fall after we were short of elixir)
 TOP_CARDS, TOP_CELLS, APART, FINAL = 4, 4, 1.5, 4
+# full boards (scope "board")
+H_S, FOE_HP, FOE_LEVEL = 10.0, 0.7, 10               # seconds played; the HP share every enemy body gets (HP is not read: 0.35 to 1 rank alike); their usual level
+DELAY_S = 1.6                                        # decision -> landing from the frame decided on; the enemies are already drawn ``lead_s`` ahead
+BOARD_GAIN, BOARD_ELIXIR, BOARD_FALL, DEALT = 300.0, 300.0, 500, 0.5        # simulated HP: to overrule, for an extra elixir, for a fallen princess; worth of damage WE deal
+MIN_SCORE, OUR_SIDE = 0.4, 18.7                      # a detection counts from here; an attack is on when a body is on our side of this row
 BUDGET_S = 0.45                                      # the model's own play waits this long for an answer, never longer
 
 
@@ -139,18 +162,23 @@ class DefenceCheck:
     clock: Callable[[], float] = time.monotonic
     attack: Optional[Attack] = None
     match: int = 0
+    scope: str = "lone"
+    lead_s: float = 1.3
+    toss: Callable[[], float] = random.random
     _last: dict = field(default_factory=dict)
+    _read: Optional[tuple] = None                     # this read's units, tower shares, tower flags
 
     def new_match(self) -> None:
-        self.match += 1; self.attack, self._last = None, {}
+        self.match += 1; self.attack, self._last, self._read = None, {}, None
 
     @property
     def acting(self) -> bool:
-        return self.mode == "on" or (self.mode == "alternate" and self.match % 2 == 1)
+        return self.mode in ("on", "coin") or (self.mode == "alternate" and self.match % 2 == 1)
 
     # ------------------------------------------------------------------ what is attacking
     def watch(self, t: float, units: Sequence, frac: Sequence, alive: Sequence) -> None:
         """Once per read, before the decision, on the same units the decision sees (host seconds)."""
+        self._read = (units, frac, alive)
         foes = [u for u in units if u.side == 1 and not getattr(u, "held", False)]; names = {u.bab for u in foes}
         fresh = {n for n in names if t - self._last.get(n, -99.0) > GAP_S}
         around = {u.bab for u in units if u.side == 1} | {n for n, s in self._last.items() if t - s <= COMPANY_S}
@@ -164,14 +192,31 @@ class DefenceCheck:
         if known is None: return
         x, row = sum(u.x for u in foes) / len(foes) * 18, 32 - sum(u.y for u in foes) / len(foes) * 32
         if not ROWS[0] <= row <= ROWS[1]: return
+        self.attack = Attack(n, known[0], known[1], t, (min(max(int(x), 1), 16) + .5, 17.5), self._own(units), self._towers(frac, alive), [int(bool(v)) for v in alive[3:6]])
+
+    def _towers(self, frac: Sequence, alive: Sequence) -> list:
         hp = [KING_HP, PRINCESS_HP.get(self.tower_level, 2534), PRINCESS_HP.get(self.tower_level, 2534)]
-        hp = [0 if not alive[i] else max(1, round(h * (1.0 if frac[i] is None else frac[i]))) for i, h in enumerate(hp)]
+        return [0 if not alive[i] else max(1, round(h * (1.0 if frac[i] is None else frac[i]))) for i, h in enumerate(hp)]
+
+    @staticmethod
+    def _own(units: Sequence) -> list:
         own = []
         for u in units:
             if u.side == 0 and u.bab in SIM_BODY:
                 r = 32 - u.y * 32; r = (14.4 if r < 16 else 17.6) if 14.9 < r < 17.1 else r          # nobody stands in the river
                 own.append([SIM_BODY[u.bab], round(min(max(u.x * 18, .6), 17.4), 2), round(min(max(r, .6), 31.0), 2)])
-        self.attack = Attack(n, known[0], known[1], t, (min(max(int(x), 1), 16) + .5, 17.5), own, hp, [int(bool(v)) for v in alive[3:6]])
+        return own
+
+    @staticmethod
+    def _foes(units: Sequence) -> list:
+        """Every enemy body, those carried through a lost read too, as the simulator takes them; [] unless one is on our side."""
+        foes = []
+        for u in units:
+            if u.side == 1 and u.bab in FOE_BODY and getattr(u, "score", 1.0) >= MIN_SCORE:
+                x, r = u.x * 18, 32 - u.y * 32
+                if 14.9 < r < 17.1 and not (2 < x < 5 or 13 < x < 16): r = 14.4 if r < 16 else 17.6      # on the river only at the bridges
+                foes.append([FOE_BODY[u.bab], round(min(max(x, .6), 17.4), 2), round(min(max(r, .6), 31.4), 2), FOE_HP])
+        return foes if any(f[2] <= OUR_SIDE for f in foes) else []
 
     def played(self) -> None:
         """A card of ours was accepted: the attack has its first answer."""
@@ -180,7 +225,8 @@ class DefenceCheck:
     @property
     def may_act(self) -> bool:
         """Could a review now change the play? If not, the caller taps first and reviews after: logging must not slow the model down."""
-        return self.acting and self.attack is not None and self.attack.name in TESTED
+        lone = self.attack is not None and self.attack.name in TESTED
+        return self.acting and (lone or self.scope == "board" and self._read is not None and bool(self._foes(self._read[0])))
 
     # ------------------------------------------------------------------ the check
     def _fight(self, plays: list) -> dict:
@@ -191,23 +237,52 @@ class DefenceCheck:
         """``d``: the model's play; ``options()``: [{card, x, y, cost}, ..] in its own order, x / row in tiles from the left / our back line, ``d``'s own play not needed.
         -> (the option to play instead, or None; what to log, or None when there is nothing to check)."""
         a = self.attack
-        if a is None or a.done or not a.alone or not d.get("play") or d.get("rule") in ("barrel", "threat") or t - a.t0 > FIRST_S: return None, None
+        if not d.get("play") or d.get("rule") in ("barrel", "threat"): return None, None
+        lone = a is not None and not a.done and a.alone and t - a.t0 <= FIRST_S
+        if self.scope == "board" and not (lone and a.name in TESTED): return self._review_board(d, options)
+        if not lone: return None, None
         start = self.clock(); tick = round((t - a.t0 + LAG_S) * 20)
-        mine = dict(card=d["card"], x=d["x"] * 18, y=32 - d["y"] * 32, cost=COST[d["card"]]); opts = [mine] + [o for o in options() if (o["card"], round(o["x"], 1), round(o["y"], 1)) != (mine["card"], round(mine["x"], 1), round(mine["y"], 1))]
+        opts = self._with_mine(d, options())
         rec = dict(attack=a.name, dt=round(t - a.t0, 2), at=a.at, tower_hp=a.tower_hp, tested=a.name in TESTED, n=len(opts))
         fight = lambda o, k: self._fight([[SIM_CARD[o["card"]], round(o["x"], 3), round(o["y"], 3), max(0, tick + k)]])
+        return self._choose(rec, start, opts, fight, float, GAIN, ELIXIR, a.name in TESTED)
+
+    def _review_board(self, d: dict, options: Callable[[], list]) -> tuple[Optional[dict], Optional[dict]]:
+        """The same question on the board as it is now."""
+        if self._read is None or d["card"] == "x_bow": return None, None
+        units, frac, alive = self._read; foes = self._foes(units)
+        if not foes: return None, None
+        start = self.clock(); tick = round((DELAY_S - self.lead_s) * 20); opts = self._with_mine(d, options())
+        board = dict(enemy=None, at=None, enemy_level=FOE_LEVEL, levels=self.levels, tower_level=self.tower_level, tower_hp=self._towers(frac, alive), foe_towers=[int(bool(v)) for v in alive[3:6]],
+                     own=self._own(units), foes=foes, until=round(H_S * 20), both=True, fall=BOARD_FALL, strict=True)
+        rec = dict(attack="board", foes=[f[:3] for f in foes], own=board["own"], tower_hp=board["tower_hp"], tested=True, n=len(opts))
+        fight = lambda o, k: dict(board, plays=[[SIM_CARD[o["card"]], round(o["x"], 3), round(o["y"], 3), max(0, tick + k)]])
+        return self._choose(rec, start, opts, fight, lambda v: v[0] - DEALT * v[1], BOARD_GAIN, BOARD_ELIXIR, True)
+
+    @staticmethod
+    def _with_mine(d: dict, options: list) -> list:
+        """The model's play first, then the options that are not that very play."""
+        key = lambda o: (o["card"], round(o["x"], 1), round(o["y"], 1))
+        mine = dict(card=d["card"], x=d["x"] * 18, y=32 - d["y"] * 32, cost=COST[d["card"]])
+        return [mine] + [o for o in options if key(o) != key(mine)]
+
+    def _choose(self, rec: dict, start: float, opts: list, fight: Callable, value: Callable, gain: float, elixir: float, may: bool) -> tuple[Optional[dict], Optional[dict]]:
+        """Two rounds: everything once, then the model's play and the FINAL best again a little early and late. ``value``: a fight's answer -> what it costs us."""
+        mine = opts[0]
         left = lambda: BUDGET_S - (self.clock() - start)
-        first = self.ask([fight(o, 0) for o in opts], left())
+        cost = lambda a: None if a is None else [None if v is None else value(v) for v in a]
+        first = cost(self.ask([fight(o, 0) for o in opts], left()))
         if first is None or first[0] is None: return None, dict(rec, failed="no answer in time" if first is None else "the model's own play cannot be simulated", ms=round((self.clock() - start) * 1000))
-        price = lambda i: ELIXIR * max(0, opts[i]["cost"] - mine["cost"])
+        price = lambda i: elixir * max(0, opts[i]["cost"] - mine["cost"])
         order = sorted((i for i in range(1, len(opts)) if first[i] is not None), key=lambda i: first[i] + price(i))[:FINAL]
-        if not order or first[0] - first[order[0]] - price(order[0]) <= GAIN / 2:                          # not close to an overrule: spare the second round
+        if not order or first[0] - first[order[0]] - price(order[0]) <= gain / 2:                          # not close to an overrule: spare the second round
             return None, dict(rec, model=[mine["card"], first[0]], best=first[order[0]] if order else None, ms=round((self.clock() - start) * 1000))
-        finals = [0] + order; more = self.ask([fight(opts[i], k) for i in finals for k in (-JITTER, JITTER)], left())
+        finals = [0] + order; more = cost(self.ask([fight(opts[i], k) for i in finals for k in (-JITTER, JITTER)], left()))
         if more is None or any(v is None for v in more): return None, dict(rec, failed="no second answer in time", ms=round((self.clock() - start) * 1000))
         score = {i: (first[i] + more[2 * k] + more[2 * k + 1]) / 3 for k, i in enumerate(finals)}
         pick = min(order, key=lambda i: (score[i] + price(i), i))
-        swap = score[0] - score[pick] - price(pick) > GAIN
+        swap = score[0] - score[pick] - price(pick) > gain
+        coin = self.toss() < 0.5 if self.mode == "coin" and swap else None
         rec.update(model=[mine["card"], round(mine["x"], 1), round(mine["y"], 1), round(score[0])], pick=[opts[pick]["card"], round(opts[pick]["x"], 1), round(opts[pick]["y"], 1), round(score[pick])],
-                   would_swap=swap, acted=bool(swap and self.acting and a.name in TESTED), ms=round((self.clock() - start) * 1000))
+                   would_swap=swap, acted=bool(swap and self.acting and may and coin is not False), **({} if coin is None else {"coin": coin}), ms=round((self.clock() - start) * 1000))
         return (opts[pick] if rec["acted"] else None), rec

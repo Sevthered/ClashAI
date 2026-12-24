@@ -872,8 +872,8 @@ def run_live(a) -> int:
         pool = SimPool(a.defence_workers, log=Path(a.log).with_suffix(".sim.err"))
         if pool.start():
             levels, tower = read_levels()
-            defence = DefenceCheck(pool.ask, mode=a.defence_check, levels=levels, tower_level=tower)
-            print(f"defence check: {a.defence_check}, our levels {levels}, towers {tower}", flush=True)
+            defence = DefenceCheck(pool.ask, mode=a.defence_check, scope=a.defence_scope, lead_s=a.lead_s, levels=levels, tower_level=tower)
+            print(f"defence check: {a.defence_check} ({a.defence_scope}), our levels {levels}, towers {tower}", flush=True)
         else:                                            # never a reason not to play
             print(f"defence check OFF: the simulator did not start ({pool.error})", flush=True)
     matches = 0
@@ -1155,9 +1155,10 @@ def run_live(a) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--defence-check", choices=("off", "shadow", "on", "alternate"), default="off",
+    ap.add_argument("--defence-check", choices=("off", "shadow", "on", "alternate", "coin"), default="off",
                     help="simulate the model's own alternatives before its first answer to a lone attack (pipeline.live.defence): shadow = log only, "
-                         "on = swap when clearly better, alternate = on in odd matches, shadow in even ones")
+                         "on = swap when clearly better, alternate = on in odd matches, shadow in even ones, coin = each swap on the toss of a coin")
+    ap.add_argument("--defence-scope", choices=("lone", "board"), default="board", help="board: every play while an enemy is on our side, not only the first answer to a lone attack")
     ap.add_argument("--defence-workers", type=int, default=4)
     ap.add_argument("--ckpt", type=Path, default=Path("models/gen_sweep_d256x4_s0.pt"),
                     help="live policy: the d256x4 generalist (owner, 2026-12-22). The X-Bow fine-tune "

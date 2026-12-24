@@ -6,6 +6,7 @@ Chooser: the board as read, every body at SEE_HP of its HP. Judge: 8 worlds it d
 Horizon H seconds. Damage is the simulator's, so it is also given discounted by EFFECT = 0.32, the share of a simulated reply effect that showed up live (board_v_live.py reply 9)."""
 import collections
 import json
+import os
 import random
 import statistics as st
 import sys
@@ -14,6 +15,7 @@ sys.path[:0] = [".", "research/2026-12-25-full-board"]
 import board_v_live as B  # noqa: E402
 
 H, SEE_HP, EFFECT, DELAY = 10.0, 0.7, 0.32, 1.6
+HELD, JUDGES = os.environ.get("HELD") == "1", int(os.environ.get("JUDGES", 8))          # HELD: enemies carried through a lost read are put on the board too
 COST = {"knight": 3, "archers": 3, "tesla": 4, "x_bow": 6, "skeletons": 1, "electro_spirit": 1, "the_log": 2, "fireball": 4}
 
 
@@ -32,7 +34,7 @@ def candidates(ckpt, tau, tag):
             nm += 1; pol.new_match()
             for i, r in enumerate(R):
                 X, q = r["reads"], r["decision"]; took = q["play"] and r.get("accepted")
-                foes = [u for u in X["units"] if u[1] == 1 and u[4] >= .4 and u[0] in B.BODY]
+                foes = [u for u in X["units"] + (X.get("held_units", []) if HELD else []) if u[1] == 1 and u[4] >= .4 and u[0] in B.BODY]
                 if took and q.get("rule") not in ("barrel", "threat") and any(32 - u[3] <= 18.7 for u in foes):
                     us = [Detection(key.get(u[0]), u[1], u[2] / 18, u[3] / 32, u[4], u[0], held=h) for L, h in ((X["units"], False), ([u for u in X.get("held_units", []) if u[1] == 1], True)) for u in L]
                     x = Reads(True, X["timer_text"], X["timer_conf"], X["t_sec"], X["elixir"], X["hand"], X["ready"], X["next_card"], X["tower_hp"], us)
@@ -51,7 +53,7 @@ def job(j):
     from pipeline.live import defence_sim as D
     o, seed = j; rng = random.Random(seed)
     worlds = [([[*f, SEE_HP] for f in o["foes"]], k, 10) for k in (1, 6, 11)]
-    for _ in range(8):
+    for _ in range(JUDGES):
         fo = [[n, min(max(x + rng.uniform(-1, 1), .6), 17.4), min(max(y + rng.uniform(-1, 1), .6), 31.4), rng.uniform(.3, 1)] for n, x, y in o["foes"] if rng.random() > .1]
         worlds.append(([[n, *B.clamp(x, y), s] for n, x, y, s in fo], max(0, 6 + rng.randint(-5, 5)), 10 + rng.choice((-1, 0, 0, 1))))
     res = []
