@@ -86,3 +86,9 @@ is moved to the bridge, so its (3,6) rows repeat the (3,17) ones (91 cards ident
 each trial logs the damage. Both taps wait the same server delay, so the gap between the landings is the gap between the taps: no fitted number needed.
 First tests: Hog at (3,17) v Tesla on corners (8,11) / (9,11) / (9,14) at +1.0 and +2.0 s, and `none`. The attacker needs Hog + 7 spells (they leave nothing on the board).
 The second phone needs its own device profile (`pipeline/live/devices/`) unless its screen has the Mi 9 SE's shape at 720x1280.
+
+# Live change (owner's yes, 2026-12-24 21:30)
+
+The guard's Tesla v Hog Rider goes on corner (8,11) / (10,11), and a Hog sighting survives a lost read (1.3 s). Hog only: at Royal Hogs, Ram Rider and Battle Ram column 9 is better.
+`guard_replay.py auto24..29`, old v new guard on the same reads (with the memory still on for every win condition): 72 -> 80 forced answers, 6 earlier, 0 later. Not covered: a Tesla the model plays
+by itself on the first read of a Hog (5 of the 15 studied) keeps its own tile.

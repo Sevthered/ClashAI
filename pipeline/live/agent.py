@@ -591,6 +591,9 @@ class LivePolicy:
                 bx, by = answer_spot(card0, barrel)
                 x, y = bx / 18, by / 32
                 d["barrel"] = barrel.tower
+            elif rule == "wincon" and card0 == "tesla" and (spot := G.hog_tesla_spot(wth, reads.units)) is not None:
+                x, y = spot[0] / 18, spot[1] / 32
+                d["hog_tesla"] = True
             elif card0 == "the_log" and self.log_guard:
                 y2 = log_aim_y(reads.units, x * 18, y * 32, self.flying, self.speed) / 32
                 if y2 > y:

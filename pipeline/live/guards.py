@@ -106,6 +106,11 @@ WIN_ANSWERS_GROUND = ("tesla", "knight", "skeletons")
 WIN_MIN_Y, WIN_MAX_Y = 8.0, 19.0
 WIN_MATCH_R, WIN_GAP_S = 3.0, 6.0
 PULL_Y, PULL_DX, PULL_R = 21.0, 2.5, 3.0     # Tesla: tiles from the top / from the centre toward the lane / radius
+# Tesla v Hog Rider goes on one exact corner (owner, 2026-12-24): simulated over the 39 lone Hogs of the live logs 154 mean tower damage, against 341 on
+# the centre column the model takes inside PULL_R. Hog only: for Royal Hogs, Ram Rider and Battle Ram the centre column is the better one.
+HOG_TESLA = {"hog_rider": (1.0, 21.0), "hog": (1.0, 21.0)}      # tiles from the centre toward the lane / from the top
+# The reader often loses a unit for one read, which restarted the two-read confirmation: a Hog Rider sighting counts this long (owner, 2026-12-24)
+WIN_MEMORY_S = 1.3
 LANE_Y, LANE_R = 19.5, 3.0                   # troops: in front of my tower in the threat's lane
 
 
@@ -120,7 +125,8 @@ class WinconThreat:
 @dataclass
 class WinconWatch:
     last_forced: Optional[float] = None
-    _prev: list = field(default_factory=list)   # (name, x, y) on the last read
+    _prev: list = field(default_factory=list)   # (name, x, y, t) of the last WIN_MEMORY_S
+    _last_read: Optional[float] = None
     _forced_tracks: list = field(default_factory=list)   # (name, x, y, t) answered
 
     def reset(self) -> None:
@@ -131,8 +137,10 @@ class WinconWatch:
         cur = [(d.bab, d.x * 18, d.y * 32) for d in units
                if d.side == 1 and d.bab in WINCON and not getattr(d, "held", False)]
         best = None
+        old = [p for p in self._prev if p[3] == self._last_read or (p[0] in HOG_TESLA and 0 <= t - p[3] <= WIN_MEMORY_S)]     # the last read always counts
         for n, x, y in cur:
-            prev = [p for p in self._prev if p[0] == n and np.hypot(p[1] - x, p[2] - y) <= WIN_MATCH_R]
+            prev = [p for p in old if p[0] == n and np.hypot(p[1] - x, p[2] - y) <= WIN_MATCH_R]
+            prev = [p for p in prev if p[3] == max(q[3] for q in prev)]          # its newest sighting only
             if not prev or not WIN_MIN_Y <= y <= WIN_MAX_Y:
                 continue
             if y < max(p[2] for p in prev) - 0.3:            # moving away from me
@@ -142,7 +150,7 @@ class WinconWatch:
                 continue
             if best is None or y > best.y:
                 best = WinconThreat(n, x, y, n in WINCON_AIR)
-        self._prev = cur
+        self._prev, self._last_read = [p for p in old if 0 <= t - p[3] <= WIN_MEMORY_S] + [(*c, t) for c in cur], t
         return best
 
     def should_force(self, t: float) -> bool:
@@ -159,3 +167,13 @@ def wincon_spot(card: str, th: WinconThreat) -> tuple[float, float, float]:
     if card == "tesla":
         return 9.0 + side * PULL_DX, PULL_Y, PULL_R
     return float(np.clip(th.x, 1.5, 16.5)), LANE_Y, LANE_R
+
+
+def hog_tesla_spot(th: WinconThreat, units: Sequence) -> Optional[tuple[float, float]]:
+    """The exact corner (tiles from the left / top) for a Tesla against a Hog Rider; None for other threats, or when a building of mine stands there."""
+    if th.name not in HOG_TESLA:
+        return None
+    dx, y = HOG_TESLA[th.name]
+    x = 9.0 + (dx if th.x >= 9.0 else -dx)
+    taken = any(u.side == 0 and u.bab in ("x_bow", "tesla") and max(abs(u.x * 18 - x), abs(u.y * 32 - y)) < 2.5 for u in units)
+    return None if taken else (x, y)
