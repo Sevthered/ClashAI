@@ -67,3 +67,15 @@ No evolutions. Tiles are (column, row), left lane, row 0 = our back line, row 14
      1.1 s in 23 of 39 instead of 19, and speeds up 3 of the 5 late Tesla cases (one attack gets later: the matching needs care).
 - **The retrain does not fix it so far.** `hog_replay.py CKPT TAU` feeds the logged reads to a checkpoint. d256x4 repeats its live replies. d256x6 at epoch 3 has the
   same late gates (0.01-0.4 for 1.5 s, then 0.78-0.93), and plays Tesla within 1.1 s in 5 of 20 (d256x4: 10 of 20). Run it again on the final checkpoint.
+
+# Our 8 cards against the whole game (2026-12-24, 21:20)
+
+2,223,729 placements in 13 minutes (box 1,226/s, Mac 1,788/s). Read `data/all_box.jsonl` + `data/all_mac.jsonl` with `report_all.py`. NOTE: a troop aimed at our tower
+is moved to the bridge, so its (3,6) rows repeat the (3,17) ones (91 cards identical); counts below are per card, spells left out (no card of ours blocks them).
+
+- 101 attacks, each ALONE at the left bridge (level 11, three at 10), answered on the best tile, landing 1.8-3.0 s later: **83 stopped by one card** (<= 100 mean damage),
+  9 mostly (<= a third), 9 not: P.E.K.K.A, Three Musketeers, Royal Recruits, Elite Barbarians, Royal Giant, Golem, Electro Giant, Goblin Party Hut, PrinceBuff.
+- Attacks each card can stop: Tesla 70, X-Bow 68, Knight 64, Archers 56, Fireball 37, Log 17, Skeletons 15, Electro Spirit 8.
+- Few-tile answers (fragile): Giant v Tesla 1 tile, Prince v Knight 4, Mega Knight v Knight 12. Hog v Tesla 12, Balloon v Tesla 26.
+- Best tile per attack is chosen with hindsight; real agreement is only known on average (39 attacks). Test before use.
+- **13 workers on the box cut training from ~2,400 to ~1,340 rows/s for the whole run (~5 min lost). While it trains, sweep on the Mac.**
