@@ -12,6 +12,7 @@ default ``cell`` = S1's cell_tile_top1 on that sample; ``cell_gate`` = its mean 
 ``--out-dir/gen[_tag]_s<seed>.pt`` with S1's layout + ``gen`` / ``card_vocab`` / ``d_c`` / ``data_meta.split``.
 ``--finetune-from``: the starting weights are scored first (epoch 0) and saved as the checkpoint; an epoch replaces them
 only if it beats them, so a fine-tune never ships worse than its generalist on its own selection score.
+``--state-every N``: the full training state every N steps; the same command started again continues bit-equal from it.
 ``--limit-rows N``: a seeded random N of the TRAIN rows (v3val is always complete).
 ``--deck-weighting sqrt``: each epoch draws len(train) rows WITH replacement, row weight 1 / sqrt(train rows of its
 deck), so a deck's share goes as sqrt(its rows) instead of its rows (icebow/hogeq sides dominate the starter).
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -528,6 +530,9 @@ def main(argv=None) -> int:
                          "too (key 'clean')")
     ap.add_argument("--patience", type=int, default=0,
                     help="stop after this many epochs without a better --select (0 = run every epoch)")
+    ap.add_argument("--state-every", type=int, default=0,
+                    help="generalist trainer: write the full training state (state_gen_<tag>.pt in --out-dir) every N steps "
+                         "and after every epoch; the same command started again continues from it (0 = off)")
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-rows", type=int, default=100000)
@@ -546,6 +551,8 @@ def main(argv=None) -> int:
     if a.feature_version is not None and max(expected_data_version, 2) != max(version, 2):
         raise ValueError("feature version does not match dataset")
     a.feature_version = version if a.feature_version is None else a.feature_version
+    if opp_mode and a.state_every:
+        raise ValueError("--state-every is for the plain generalist trainer")
     if opp_mode and a.finetune_from is not None:
         raise ValueError("--finetune-from is for the plain generalist trainer; the opp trainer takes --init")
     if opp_mode:
@@ -658,10 +665,41 @@ def main(argv=None) -> int:
                     "n_params": n_params, "gen": True, "card_vocab": vocab_list, "d_c": a.d_c, "data_meta": data_meta,
                     **({"finetuned_from": str(a.finetune_from)} if a.finetune_from is not None else {})}, ckpt)
 
+    state_path = a.out_dir / f"state_gen_{tag}.pt"
+    run_args = {k: v for k, v in _args.items() if k != "state_every"}
+    start_ep, resume = 0, None
+    if a.state_every and state_path.exists():
+        resume = torch.load(state_path, map_location="cpu", weights_only=False)
+        if resume["args"] != run_args or resume["steps"] != steps:
+            raise ValueError(f"{state_path} belongs to a run with other arguments or data: move it away or use another --tag")
+
+    def save_state(epoch: int, nb: int, perm_state: dict, tot: float, parts_acc: dict) -> None:
+        """Everything the next step depends on; written to the side first, so a crash never leaves half a file."""
+        tmp = state_path.with_suffix(".tmp")
+        torch.save({"args": run_args, "steps": steps, "epoch": epoch, "nb": nb, "model": model.state_dict(),
+                    "opt": opt.state_dict(), "sched": sched.state_dict(), "perm_state": perm_state,
+                    "rng": rng.bit_generator.state, "torch_rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state() if dev.type == "cuda" else None,
+                    "live_gen": live_gen.get_state() if live_gen is not None else None,
+                    "tot": tot, "parts_acc": parts_acc, "hist": hist, "best": best, "stale": stale,
+                    "seconds": time.time() - t0}, tmp)
+        os.replace(tmp, state_path)
+
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
-    if init_state is not None:                       # the starting point on these val rows: what the fine-tune adds
+    if resume is not None:
+        model.load_state_dict(resume["model"]); opt.load_state_dict(resume["opt"]); sched.load_state_dict(resume["sched"])
+        rng.bit_generator.state = resume["rng"]
+        torch.set_rng_state(resume["torch_rng"])
+        if dev.type == "cuda" and resume["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(resume["cuda_rng"])
+        if live_gen is not None:
+            live_gen.set_state(resume["live_gen"])
+        hist, best, stale, start_ep = resume["hist"], resume["best"], resume["stale"], resume["epoch"]
+        t0 -= resume["seconds"]
+        print(json.dumps({"resumed": str(state_path), "epoch": start_ep + 1, "step": resume["nb"]}), flush=True)
+    elif init_state is not None:                     # the starting point on these val rows: what the fine-tune adds
         ev0 = evaluate(model, va, grid=a.grid)
         ev0_v3 = evaluate(model, v3, grid=a.grid) if len(v3_idx) else {"rows": 0}
         print(json.dumps({"epoch": 0, **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev0.items()}}),
@@ -673,15 +711,26 @@ def main(argv=None) -> int:
         ev0["select_score"] = best = select_score(ev0, a.select)
         hist.append(ev0)
         save(0, ev0)
-    for ep in range(a.epochs):
+    for ep in range(start_ep, a.epochs):
+        if a.patience and stale >= a.patience:           # resumed after the epoch that ended the run
+            break
         model.train()
         te = time.time()
+        mid = resume if resume is not None and resume["nb"] else None        # resume inside this epoch
+        resume = None
+        if mid is not None:
+            rng.bit_generator.state = mid["perm_state"]
+        perm_state = rng.bit_generator.state
         perm = rng.permutation(tr_idx) if p_row is None else rng.choice(tr_idx, size=len(tr_idx), p=p_row)
         tot, nb, parts_acc = 0.0, 0, {}
+        if mid is not None:
+            tot, nb, parts_acc = mid["tot"], mid["nb"], mid["parts_acc"]
+            rng.bit_generator.state = mid["rng"]
+        nb0 = nb
         amp = a.amp == "bf16" and dev.type == "cuda"
         if amp:                                          # TF32 for the fp32 parts the autocast leaves (optimizer etc.)
             torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
-        for s in range(0, len(perm) - a.bs + 1, a.bs):
+        for s in range(nb0 * a.bs, len(perm) - a.bs + 1, a.bs):
             b = rows.batch(perm[s:s + a.bs])
             if live_gen is not None:
                 b = live_batch(b, live_gen)
@@ -697,8 +746,10 @@ def main(argv=None) -> int:
                 parts_acc[k] = parts_acc.get(k, 0.0) + v
             if nb % 200 == 0:
                 print(json.dumps({"epoch": ep + 1, "step": nb, "of": len(perm) // a.bs,
-                                  "rows_per_s": round(nb * a.bs / (time.time() - te)), "loss": round(tot / nb, 4)}),
-                      flush=True)
+                                  "rows_per_s": round((nb - nb0) * a.bs / (time.time() - te)),
+                                  "loss": round(tot / nb, 4)}), flush=True)
+            if a.state_every and nb % a.state_every == 0:
+                save_state(ep, nb, perm_state, tot, parts_acc)
         train_s = time.time() - te
         ev = evaluate(model, va, grid=a.grid)
         # the v3val instrument can be empty (a dataset built without the reference deck's val rows): skip it rather
@@ -725,6 +776,8 @@ def main(argv=None) -> int:
         (a.out_dir / f"hist_gen_{tag}.json").write_text(json.dumps({"seed": a.seed, "n_params": n_params,
                                                                      "ckpt": str(ckpt), "val_sample": a.val_sample,
                                                                      "val_rows": va_idx.tolist(), "hist": hist}))
+        if a.state_every:
+            save_state(ep + 1, 0, rng.bit_generator.state, 0.0, {})
         if a.patience and stale >= a.patience:
             print(json.dumps({"early_stop": ep + 1, "best": best, "patience": a.patience}), flush=True)
             break
