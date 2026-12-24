@@ -16,3 +16,39 @@ Checked against two TikTok clips of @clash_perfect (their simulator is unknown; 
 - Not known: agreement with the REAL game. RoyaleSim publishes 98.8% of unit positions within a quarter tile (40 matches, version 0.1.10, towers
   left out, no evolutions or champions; https://royalegym.github.io/RoyaleGym/accuracy/). Clip 2 shows results can turn on one tick.
 - Traps: no plays before tick 90 (start_tick 100); a tap beyond the river or on an own tower is accepted and MOVED (247 accepted, 222 land where tapped).
+
+# The study: our deck, real levels, five attacks (2026-12-24, evening)
+
+`attacks.py` (live logs -> attacks) -> `study.py table|real` on the box -> `report.py`; `lag_check.py`, `tesla_hog.py`. Own levels Knight 12, Archers 11,
+X-Bow 11, Log 11, Tesla 10, Fireball 10, Skeletons 9, Electro Spirit 8, towers 9; enemy level = the most common of 81 opponents (Hog 11, others 10).
+No evolutions. Tiles are (column, row), left lane, row 0 = our back line, row 14 = at the river.
+
+## Does the sim agree with the real game? Roughly
+
+- 39 lone bridge attacks replayed with our own units on the board and the agent's real replies: mean damage 420 in the sim, 482 live, rank correlation 0.57,
+  30 of 39 within about one Hog hit (350). Good for averages over many attacks, not for one attack.
+- **One number was fitted on (37 of) these same attacks:** a play lands 1.8 s after the decision, counted from the enemy's first sight. 1.2 s gives correlation 0.32 and
+  half the live damage, 1.8 s 0.64; flat from 1.8 to 2.4.
+- Teslas fit as tapped (15 v Hog: 613 sim, 626 live), NOT one tile left (> 1300), against the pre-A3 finding of 2026-12-23. Open.
+
+## Best single card, landing 1.8-3.0 s after the enemy (mean tower damage, best tile)
+
+| | nothing | Tesla | X-Bow | Archers | Knight | Skeletons | E-Spirit | Log | Fireball |
+|---|---|---|---|---|---|---|---|---|---|
+| Hog Rider (edge / bridge) | 2851 | **0** | **0** | 634 | 810 | 845 / 810 | 2534 | 1902 | 1268 |
+| Princess | 1989 | 221 | 340 | 238 | 272 | 289 | 2074 | **153** | **153** |
+| Battle Ram | 2534 | **0** | **0** | 502 | 521 | 1333 | 2320 | 2410 | 1295 |
+| Royal Hogs | 3137 | 305 | **89** | 923 | 1213 | 1288 | 2523 | 1913 | 246 |
+| Goblin Barrel | 1368 | 355 | 659 | 190 | 367 | 507 | 633 | **0** | 456 |
+
+- Goblin Barrel: the live rule's Log tile (row 3) gives 0 for landings 1.8-3.0 s after the throw. Keep it.
+
+## The agent against the best tile
+
+- All 73 answered attacks: nothing 1816, the agent's replies 446 (5.5 elixir), the best single card in hand on its best tile 135. That last number uses hindsight
+  (the tile is chosen per attack): an upper limit, not a target.
+- **Tesla v Hog is the clear gap.** 15 attacks: agent 613 (live 626); ONE fixed tile for all of them, (8,11) or (5,7): 120. The agent mostly taps column 9.
+- **Late, not only misplaced:** 10 decided within 1 s: 127; 5 later: 1584 (n is small). In 4 of those 5 it held Tesla and 6-9 elixir and the gate stayed at 0.02-0.51
+  for ~1.5 s, then jumped to 0.83-0.99 with the Hog over the bridge.
+- Row 14 (at the river) is the dangerous one when late: (9,14) 2566 against (8,11) 444 at 1.3-2.2 s.
+- Other replies (Princess, Battle Ram, Royal Hogs): 1-6 attacks per card, too few to say.
