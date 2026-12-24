@@ -28,6 +28,6 @@ def test_the_newest_sighting_decides_the_direction():
 def test_the_corner():
     th = lambda n, x: G.WinconThreat(n, x, 15, False)
     assert G.hog_tesla_spot(th("hog_rider", 3), []) == (8, 21) and G.hog_tesla_spot(th("hog_rider", 15), []) == (10, 21)
-    assert G.hog_tesla_spot(th("royal_hog", 3), []) is None
+    assert G.hog_tesla_spot(th("royal_hog", 3), []) is None and G.hog_tesla_spot(th("hog", 3), []) is None          # "hog" is Mother Witch's
     assert G.hog_tesla_spot(th("hog_rider", 3), [u("x_bow", 8.5, 19.5, side=0)]) is None                                    # my X-Bow stands there
     assert G.hog_tesla_spot(th("hog_rider", 3), [u("x_bow", 14, 19.5, side=0)]) is not None

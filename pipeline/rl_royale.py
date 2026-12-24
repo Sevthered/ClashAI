@@ -3392,6 +3392,7 @@ def actor_main(aid: int, gen: int, in_q, out_q, base: dict) -> None:
             net = GenModel(d=int(base["d"]), layers=int(base["layers"]), d_c=int(g["d_c"]),
                            n_cards=len(g["card_vocab"]), feature_version=int(g.get("feature_version", 1))).to(dev).eval()
             model = E.GenPolicy(net, g["card_vocab"])
+            model.body_names = bool(g.get("body_names"))      # spawned bodies named as in the checkpoint's own training rows
         else:
             net = model = S1Model(d=int(base["d"]), layers=int(base["layers"])).to(dev).eval()
         pb = base.get("posture")                              # C1: the head's weights arrive with each message
@@ -3637,6 +3638,7 @@ def branch_worker_main(wid: int, in_q, out_q, base: dict) -> None:
             net = GenModel(d=int(base["d"]), layers=int(base["layers"]), d_c=int(g["d_c"]),
                            n_cards=len(g["card_vocab"]), feature_version=int(g.get("feature_version", 1))).to(dev).eval()
             model = E.GenPolicy(net, g["card_vocab"])
+            model.body_names = bool(g.get("body_names"))      # spawned bodies named as in the checkpoint's own training rows
         else:
             net = model = S1Model(d=int(base["d"]), layers=int(base["layers"])).to(dev).eval()
         phi = None
@@ -4323,7 +4325,8 @@ class Learner:
             if bc["branch_score"] == "phi" and not (REPO / bc["branch_phi_ckpt"]).exists():
                 raise SystemExit(f"branch_phi_ckpt {bc['branch_phi_ckpt']} not found")
         ick = torch.load(self.init_path, map_location="cpu")
-        self.gen = {"d_c": int(ick["d_c"]), "card_vocab": list(ick["card_vocab"])} if ick.get("gen") else None
+        self.gen = {"d_c": int(ick["d_c"]), "card_vocab": list(ick["card_vocab"]),
+                    "body_names": bool((ick.get("data_meta") or {}).get("body_names"))} if ick.get("gen") else None
         self.th = bool(self.gen and (ick.get("opp") or {}).get("timing"))   # OPP-LEARN: the opponent model is the learner
         self.opp_meta = opp_learner_meta(ick, cfg) if self.th else {}
         if self.gen and int(ick["args"].get("feature_version", 1)) >= 3:
@@ -4587,7 +4590,7 @@ class Learner:
                 "args": _py(dict(self.init_meta["args"]) | {"rl_run": self.run, "rl_init": str(self.cfg["init"])}),
                 "deck": self.init_meta["deck"], "epoch": self.init_meta["epoch"],
                 "n_params": int(self.init_meta["n_params"]), "gen": True, "d_c": int(self.gen["d_c"]),
-                "card_vocab": list(self.gen["card_vocab"]), "snapshot": {"run": self.run, "update": int(self.update)},
+                "card_vocab": list(self.gen["card_vocab"]), "data_meta": {"body_names": bool(self.gen.get("body_names"))}, "snapshot": {"run": self.run, "update": int(self.update)},
                 **getattr(self, "opp_meta", {})}                 # OPP-LEARN: opp / opp_sim / memory meta ({} otherwise)
 
     def _snapshot(self) -> tuple[str, list[Path]]:

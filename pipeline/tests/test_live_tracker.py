@@ -290,3 +290,18 @@ def test_a_king_losing_any_digit_is_a_misread():
     from pipeline.live.agent import TowerTracker as T
     assert T.lost_digit(415, 4300, True) and T.lost_digit(343, 3500, True) and T.lost_digit(681, 2700, True)
     assert not T.lost_digit(681, 2700, False) and not T.lost_digit(980, 1100, True) and not T.lost_digit(95, 199, True)
+
+
+def test_a_king_that_fell_far_while_unread_is_taken():
+    """Review 2026-12-24: 2100, unread, then 950 was refused for the rest of the match (1950 without its 1)."""
+    from pipeline.live.agent import TowerTracker
+    def king(gap_s):
+        tt = TowerTracker(my_king_max=4824)
+        tt.update([None, 2534, 2534, None, 3052, 3052], -1.0)          # a king shows no number until it is hit
+        for k in range(4): tt.update([2100, 2534, 2534, None, 3052, 3052], k * .5)
+        t = 1.5
+        while t < 1.5 + gap_s: t += .5; tt.update([None, 2534, 2534, None, 3052, 3052], t)
+        for _ in range(6): t += .5; frac, _ = tt.update([950, 2534, 2534, None, 3052, 3052], t)
+        return round(frac[0] * 4824)
+    assert king(8) == 950
+    assert king(1) == 2100                                    # no gap: still the usual lost digit

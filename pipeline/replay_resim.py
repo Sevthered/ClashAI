@@ -252,7 +252,7 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
     pending = [deque(plan.plays[0]), deque(plan.plays[1])]
     frames, play_frames, log = [], [], []
     next_frame, retries = 0, 0
-    to_press = deque((t + tick_offset, s) for t, s in press)
+    to_press = [deque((t + tick_offset, s) for t, s in press if s == k) for k in (0, 1)]      # per side: a late button must not hold up the other's
     pressed, press_missed = [], 0
     while not env.done:
         t = env.tick
@@ -260,17 +260,18 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
             frames.append(to_frame(env.raw()))
             next_frame = t - (t % record_every) + record_every
         retrying = False
-        while to_press and to_press[0][0] <= t:
-            due_t, side = to_press[0]
-            button = env.ready_button(side)
-            if button is not None and env.eng.act(side=side, ability_button=button)["accepted"]:
-                pressed.append([side, t, due_t, button])
-            elif t - due_t < PRESS_SLACK:
-                retrying = True
-                break
-            else:
-                press_missed += 1
-            to_press.popleft()
+        for queue in to_press:
+            while queue and queue[0][0] <= t:
+                due_t, side = queue[0]
+                button = env.ready_button(side)
+                if button is not None and env.eng.act(side=side, ability_button=button)["accepted"]:
+                    pressed.append([side, t, due_t, button])
+                elif t - due_t < PRESS_SLACK:
+                    retrying = True
+                    break
+                else:
+                    press_missed += 1
+                queue.popleft()
         for side in (0, 1):
             q = pending[side]
             if not q or q[0].tick > t:
@@ -296,7 +297,7 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
             else:
                 return f"play refused (code {r['result_code']})"
         # next stop: the next frame, the next due play, or one tick while a play waits for elixir
-        due = [q[0].tick for q in pending if q] + ([to_press[0][0]] if to_press else [])
+        due = [q[0].tick for q in pending if q] + [q[0][0] for q in to_press if q]
         stop = min([next_frame] + [max(d, t + 1) for d in due])
         env.advance_to(t + 1 if retrying else stop)
     # The engine's match can end before the real one did (different crowns at 3:00 -> no overtime): the plays left
@@ -315,7 +316,7 @@ def resim(env, plan, facts: dict, *, seed: int = 0, record_every: int = RECORD_E
         "resim": {"crowns_by_side": {str(s): int(st.players[s].crowns) for s in (0, 1)},
                   "tower_hp_by_side": {str(s): _tower_hp(end, s) for s in (0, 1)},
                   "end_tick": int(env.tick), "elixir_retries": retries, "seed": seed,
-                  "plays_not_replayed": left, "presses_missed": press_missed + len(to_press), "tick_offset": tick_offset},
+                  "plays_not_replayed": left, "presses_missed": press_missed + sum(map(len, to_press)), "tick_offset": tick_offset},
         "meta": {"forms_mode": getattr(env, "forms_mode", "base"), "decked_forms": {str(s): facts[s]["forms"] for s in (0, 1)},
                  "form_fallbacks": [list(f) for f in (getattr(env, "form_fallbacks", None) or [])]},
     }

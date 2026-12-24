@@ -313,7 +313,7 @@ def main_opp(a, arrs: dict, meta: dict) -> int:
     def save(path, step, ev):
         torch.save({"model": model.state_dict(), "args": _args, "deck": "generalist", "step": step, "val": ev,
                     "n_params": n_params, "gen": True, "card_vocab": vocab_list, "d_c": model.d_c, "opp": model.opp,
-                    "memory": a.memory, "data_meta": {k: meta.get(k) for k in ("source", "row_builder", "data_sha256")}},
+                    "memory": a.memory, "data_meta": {k: meta.get(k) for k in ("source", "row_builder", "data_sha256", "body_names")}},
                    path)
 
     best, t0, step, tot, nb, parts_acc = float("inf"), time.time(), 0, 0.0, 0, {}

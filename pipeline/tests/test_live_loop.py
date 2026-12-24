@@ -207,3 +207,20 @@ def test_joined_midway_an_unread_princess_is_down(monkeypatch, tmp_path):
     assert info["towers"][0][1][4] and not info["towers"][-1][1][4]
     _, _, _, info = play(monkeypatch, tmp_path, lambda t: ("battle", 1 + t, hp), 40.0)
     assert info["towers"][-1][1][4]                          # seen from the start: standing, just not read
+
+
+def test_one_misread_timer_does_not_start_a_new_match(monkeypatch, tmp_path):
+    """Review 2026-12-24: 2:40 read once as 0:40 made the next three good reads look like a new match, and --matches 1 stopped mid-battle."""
+    for bad_at in (5.0, 60.0):
+        script = lambda t: ("battle", 140 + t / 100 if bad_at <= t < bad_at + .4 else t)
+        rc, ev, _, info = play(monkeypatch, tmp_path / str(bad_at), script, 90.0) if (tmp_path / str(bad_at)).mkdir() is None else None
+        assert rc == "running" and info["new_matches"] == 1, bad_at
+
+
+def test_a_play_cut_off_by_a_lost_link_is_settled_after_the_reopen(monkeypatch, tmp_path):
+    """Review 2026-12-24: the tap was forgotten: no log line, and the guards could answer the same threat twice. Here the card is still in the hand."""
+    go = lambda name, end, **k: play(monkeypatch, [tmp_path / name, (tmp_path / name).mkdir()][0], lambda t: ("battle", t), end, wants=lambda t: 39.5 < t < 40.4, **k)
+    tap = [t for t, k in go("a", 45.0)[2] if k == "card"][0]
+    rc, ev, taps, _ = go("b", 60.0, lost_at=tap + 0.05)
+    cut = [e for e in ev if e.get("link_lost")]
+    assert (tap, "card") in taps and len(cut) == 1 and cut[0]["accepted"] is False and cut[0]["decision"]["card"] == "knight"

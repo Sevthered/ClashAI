@@ -445,6 +445,8 @@ def build(corpora: list[Path], out: Path, *, grid: str = "lattice", limit: int =
                 files.append(str(f))
     if limit:
         files = files[:limit]
+    if late_extra and not sample:
+        raise ValueError("--late-extra needs --sample: without it every replay is already in")
     late = set()
     if sample:                                                   # a seeded random part of ALL corpora (limit = the first N)
         pick = np.random.default_rng(0).permutation(len(files))[: sample + late_extra]

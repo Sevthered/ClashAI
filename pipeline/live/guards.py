@@ -108,7 +108,7 @@ WIN_MATCH_R, WIN_GAP_S = 3.0, 6.0
 PULL_Y, PULL_DX, PULL_R = 21.0, 2.5, 3.0     # Tesla: tiles from the top / from the centre toward the lane / radius
 # Tesla v Hog Rider goes on one exact corner (owner, 2026-12-24): simulated over the 39 lone Hogs of the live logs 154 mean tower damage, against 341 on
 # the centre column the model takes inside PULL_R. Hog only: for Royal Hogs, Ram Rider and Battle Ram the centre column is the better one.
-HOG_TESLA = {"hog_rider": (1.0, 21.0), "hog": (1.0, 21.0)}      # tiles from the centre toward the lane / from the top
+HOG_TESLA = {"hog_rider": (1.0, 21.0)}      # tiles from the centre toward the lane / from the top
 # The reader often loses a unit for one read, which restarted the two-read confirmation: a Hog Rider sighting counts this long (owner, 2026-12-24)
 WIN_MEMORY_S = 1.3
 LANE_Y, LANE_R = 19.5, 3.0                   # troops: in front of my tower in the threat's lane

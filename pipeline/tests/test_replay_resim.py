@@ -183,6 +183,18 @@ def test_ability_presses_are_replayed(env):
     assert rec["expected"]["seconds"] == 180.0 and [e["card"] for e in rec["log"]] == ["knight"]
 
 
+def test_a_button_that_is_not_ready_does_not_hold_up_the_other_side(env):
+    """Review 2026-12-24: one queue for both sides, so a press with no hero behind it delayed the opponent's ready one by up to PRESS_SLACK ticks."""
+    catalogue = frozenset(c.name for c in env.core.cards())
+    payload = _payload([_event(0, 120, "opponent", "knight", 9000, 20000)])
+    payload["battle"]["opponent"]["players"][0]["deck"] = [{"card_key": c + ("-hero" if c == "knight" else ""), "level": 11} for c in ICEBOW]
+    payload["battle"]["team"]["players"][0]["deck"] = [{"card_key": c, "level": 11} for c in HOG]
+    payload["events"] += [{"source_index": 5, "replay_tick_20hz": t, "side": side, "kind": "activate_ability"} for t, side in ((300, "team"), (301, "opponent"))]
+    rec = R.resim(env, R.redeal(match_plan(payload, catalogue), 0), R.side_facts(payload), press=R.presses(payload), real_seconds=180.0)
+    assert not isinstance(rec, str), rec
+    assert [(s, t - due <= 1) for s, t, due, _ in rec["presses"]] == [(1, True)] and rec["resim"]["presses_missed"] == 1
+
+
 def test_deck_matching_uses_base_keys():
     deck = load_deck("icebow")
     names = ["Tornado", "Tesla", "IceWizard", "Xbow", "Rocket", "Knight", "Log", "Skeletons"]

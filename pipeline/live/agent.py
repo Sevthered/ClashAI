@@ -170,6 +170,7 @@ class TowerTracker:
     # the side's max for the rest of the match; a held higher read raises the max only by more than RAISE_MIN
     # (auto24: a 3092 misread for 3052 held a second and became both princesses' max).
     CONFIRM_TOL, RAISE_MIN = 0.01, 0.05
+    GAP_S = 5.0
 
     def __init__(self, rubble_s: float = 2.0, rubble_frac: float = 0.35, recover_s: float = 1.0,
                  my_king_max: Optional[float] = None, late_start: bool = False):
@@ -178,6 +179,7 @@ class TowerTracker:
         self.max = [None] * 6
         self.cur: list[Optional[float]] = [None] * 6
         self.unread_since: list[Optional[float]] = [None] * 6
+        self.gap = [False] * 6                  # read again after GAP_S unread, nothing taken yet: a king may have fallen far meanwhile
         self.cand: list[Optional[tuple[float, int]]] = [None] * 6   # (value, reads running agreeing on it)
         self.conf_max: list[Optional[float]] = [None] * 6           # largest value two reads running agreed on
         self.higher_since: list[Optional[float]] = [None] * 6
@@ -210,6 +212,8 @@ class TowerTracker:
     def update(self, hp: list[Optional[int]], now: float) -> tuple[list[Optional[float]], list[bool]]:
         for i, v in enumerate(hp):
             raw = v                                          # digits were read: the tower stands, even if v is refused
+            if v is not None and self.unread_since[i] is not None and now - self.unread_since[i] >= self.GAP_S:
+                self.gap[i] = True
             if v is not None and v > self.MAX_HP:
                 v = None
             ref_max = self.max[i]
@@ -217,7 +221,7 @@ class TowerTracker:
                 ref_max = self.conf_max[i - 1 if i in (2, 5) else i + 1]
             if v is not None and ref_max is not None and self.cur[i] is None and self.dropped_digit(v, ref_max):
                 v = None                                     # a first read 484 against 4824, 352 against 3052
-            if v is not None and any(self.dropped_digit(v, ref) or self.lost_digit(v, ref, i in (0, 3))
+            if v is not None and any(self.dropped_digit(v, ref) or (not self.gap[i] and self.lost_digit(v, ref, i in (0, 3)))
                                      for ref in (self.cur[i], self.pending_low[i])):
                 v = None                                     # 2726 -> 276; a real fall never drops a whole digit place
             if v is not None:
@@ -246,6 +250,7 @@ class TowerTracker:
                     self.higher_since[i] = None
                 self.unread_since[i] = None
                 if self.cur[i] is not None and abs(self.cur[i] - v) <= self.CONFIRM_TOL * v:   # a value TAKEN
+                    self.gap[i] = False
                     c = self.cand[i]
                     self.cand[i] = ((c[0], c[1] + 1) if c and abs(v - c[0]) <= self.CONFIRM_TOL * c[0]
                                     else (float(v), 1))
@@ -840,7 +845,8 @@ def run_live(a) -> int:
             next_nav, idle_since, warned = 0.0, time.monotonic(), False
             from .menus import (BATTLE_TAP, CHEST_TAP, CLOSE_TAP, END_SCREENS, GIFT_TAP, NAUGHTY_TAP, NICE_TAP, STAY_TAP,
                                 NavGate, frozen_result, ok_button, screen)
-            nav, end_reads, new_reads, last_t, stale_warned = NavGate(), 0, 0, None, False
+            nav, end_reads, new_reads, last_t, stale_warned, started = NavGate(), 0, 0, None, False, 0.0
+            unsure = None                    # (record, decision) of a play whose confirmation the link loss cut off
             leave_by = None
 
             def end_match(why: str) -> bool:
@@ -884,8 +890,8 @@ def run_live(a) -> int:
                             leave_by = now + LEAVE_S         # the last match: clear its screens first, back to the menu
                     if leave_by is not None and (scr == "menu" or now > leave_by):
                         return 0
-                    if in_match and r.in_battle and last_t is not None and r.t_sec < min(last_t - NEW_MATCH_BACK_S,
-                                                                                         NEW_MATCH_MAX_S):
+                    if in_match and r.in_battle and last_t is not None and now - started > NEW_MATCH_BACK_S \
+                            and r.t_sec < min(last_t - NEW_MATCH_BACK_S, NEW_MATCH_MAX_S):
                         new_reads += 1                       # the clock went back: the next match is on already
                         if new_reads < 3:
                             continue
@@ -947,6 +953,7 @@ def run_live(a) -> int:
                         continue
                     last_battle = idle_since = now
                     if not in_match:
+                        started, unsure = now, None
                         nav.match_started()
                         in_match, towers = True, TowerTracker(my_king_max=MY_KING_FULL, late_start=r.t_sec > LATE_START_S)
                         pol.new_match()
@@ -967,8 +974,22 @@ def run_live(a) -> int:
                         r = perc.read(fr.image, standing=standing)
                         if not r.in_battle:
                             continue
-                    last_t = r.t_sec
                     r.t_sec = clock(r.t_sec, now)                        # continuous match time for every consumer
+                    last_t = clock.shown                                 # the confirmed clock: one misread must not start a "new match"
+                    if unsure is not None:                               # the link broke while this play was being confirmed
+                        (urec, ud), unsure = unsure, None
+                        upos = ud["hand_pos"]
+                        took = r.hand[upos] != ud["card"] and sum(c is not None for j, c in enumerate(r.hand) if j != upos) >= 2
+                        urec.update(accepted=took, link_lost=True)
+                        if took:
+                            pol.done.append((ud["tick"], ud["slot"], ud["x"], ud["y"]))
+                            pol.confirm()
+                            if bw is not None and ud.get("rule") == "barrel":
+                                bw.answered(r.t_sec)
+                        else:
+                            pol._pending, pol.played = [], []
+                        log.write(json.dumps(urec) + "\n")
+                        log.flush()
                     frac, alive = towers.update(r.tower_hp, now)
                     standing = tuple(alive)
                     pol.own_fix(r)
@@ -991,6 +1012,7 @@ def run_live(a) -> int:
                         print(f"t={r.t_sec:.0f} not tapping: foreground {fg.pkg!r}", flush=True)
                     elif d["play"] and not a.dry_run:
                         pos = d["hand_pos"]
+                        unsure = (rec, d)
                         card_px, cell_px = ctl.play(pos, *d["tap"])
                         rec.update(card_px=card_px, cell_px=cell_px)
                         ok = False
@@ -1008,7 +1030,9 @@ def run_live(a) -> int:
                                 ok = True
                                 rec["confirm_hand"] = list(h2)
                                 break
-                        rec["accepted"] = ok
+                        rec["accepted"], unsure = ok, None
+                        if not ok:
+                            pol.played = []                              # it may have landed late: the cycle count is no longer known
                         if ok:
                             pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))
                             pol.confirm()
@@ -1029,7 +1053,9 @@ def run_live(a) -> int:
                     print(f"phone link lost ({e}); opening it again", flush=True)
                     log.write(json.dumps({"event": "link_lost", "error": str(e), "time": time.time()}) + "\n")
                     log.flush()
-                    pol._pending = []
+                    if unsure is None:
+                        pol._pending = []                            # nothing was tapped: no guard has been answered
+                    # else: the card was tapped; the first read after the reopen says whether it left the hand
                     src.reopen(sleep=time.sleep)
                     print("phone link is back", flush=True)
         except KeyboardInterrupt:
