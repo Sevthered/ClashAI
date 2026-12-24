@@ -79,3 +79,10 @@ is moved to the bridge, so its (3,6) rows repeat the (3,17) ones (91 cards ident
 - Few-tile answers (fragile): Giant v Tesla 1 tile, Prince v Knight 4, Mega Knight v Knight 12. Hog v Tesla 12, Balloon v Tesla 26.
 - Best tile per attack is chosen with hindsight; real agreement is only known on average (39 attacks). Test before use.
 - **13 workers on the box cut training from ~2,400 to ~1,340 rows/s for the whole run (~5 min lost). While it trains, sweep on the Mac.**
+
+# Two-phone test of the real game (built 2026-12-24, not run yet)
+
+`pipeline/live/duel.py`: the operator's two phones in an official friendly battle (both sides level 11). Phone A plays an attack on a fixed tile, phone B answers a fixed time later;
+each trial logs the damage. Both taps wait the same server delay, so the gap between the landings is the gap between the taps: no fitted number needed.
+First tests: Hog at (3,17) v Tesla on corners (8,11) / (9,11) / (9,14) at +1.0 and +2.0 s, and `none`. The attacker needs Hog + 7 spells (they leave nothing on the board).
+The second phone needs its own device profile (`pipeline/live/devices/`) unless its screen has the Mi 9 SE's shape at 720x1280.

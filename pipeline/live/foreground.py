@@ -20,9 +20,9 @@ def parse_focus(dumpsys: str) -> Optional[str]:
     return m[0] if m else None
 
 
-def foreground_package(adb: str, timeout: float = 3.0) -> Optional[str]:
+def foreground_package(adb: str, timeout: float = 3.0, serial: Optional[str] = None) -> Optional[str]:
     try:
-        out = subprocess.run([adb, "shell", "dumpsys", "window"], capture_output=True, text=True,
+        out = subprocess.run([adb, *(["-s", serial] if serial else []), "shell", "dumpsys", "window"], capture_output=True, text=True,
                              timeout=timeout).stdout
     except (subprocess.SubprocessError, OSError):
         return None
@@ -33,7 +33,8 @@ class ForegroundWatch:
     """Background poll of the foreground package every ``every`` s; ``official()`` is True only if the last poll,
     no older than ``stale`` s, saw OFFICIAL_PKG."""
 
-    def __init__(self, adb: str, every: float = 2.0, stale: float = 6.0):
+    def __init__(self, adb: str, every: float = 2.0, stale: float = 6.0, serial: Optional[str] = None):
+        self.serial = serial             # which phone, when several are connected
         self.adb, self.every, self.stale = adb, every, stale
         self.pkg: Optional[str] = None
         self.t = 0.0
@@ -41,13 +42,13 @@ class ForegroundWatch:
         self._th = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> "ForegroundWatch":
-        self.pkg, self.t = foreground_package(self.adb), time.monotonic()
+        self.pkg, self.t = foreground_package(self.adb, **({"serial": self.serial} if self.serial else {})), time.monotonic()
         self._th.start()
         return self
 
     def _run(self) -> None:
         while not self._stop.wait(self.every):
-            self.pkg, self.t = foreground_package(self.adb), time.monotonic()
+            self.pkg, self.t = foreground_package(self.adb, **({"serial": self.serial} if self.serial else {})), time.monotonic()
 
     def official(self) -> bool:
         return self.pkg == OFFICIAL_PKG and time.monotonic() - self.t <= self.stale
