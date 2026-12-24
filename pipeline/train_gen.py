@@ -763,6 +763,8 @@ def main(argv=None) -> int:
         if va_clean is not None:
             c = evaluate(model, va_clean, grid=a.grid)
             ev["clean"] = {k: c[k] for k in ("cell_tile_top1", "card_top1", "gate_bal_acc")}
+        if dev.type == "cuda":                       # the evaluation's cached blocks: on a full 12 GB card Windows moved 1.3 GB of the
+            torch.cuda.empty_cache()                 # process to system memory, and every later epoch ran 25% slower (2026-12-24)
         ev["select_score"] = select_score(ev, a.select)
         hist.append(ev)
         print(json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in ev.items()
