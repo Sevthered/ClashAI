@@ -7,11 +7,13 @@ Runs in the SIMULATOR's Python (royalesim + royalegym, no torch), started by ``d
 One JSON object a line on stdin, ``{"id": n, "fights": [...]}``; one a line on stdout, ``{"id": n, "damage": [...]}`` (null = that fight could not be set up).
 A fight (all tiles in our own frame: column from the left, row from our back line, a tile's middle at +0.5):
 
-    enemy, at [x, y]        the attacking card (simulator name) and the tile it was played on, at tick 0
+    enemy, at [x, y]        the attacking card (simulator name) and the tile it was played on, at tick 0; enemy null = no card, only ``foes``
+    foes [[body, x, y, share], ..]   (optional) enemy bodies standing on the board at tick 0, by the engine's body name, with this share of their full HP
     enemy_level, levels     its level; {our card: level} for the 8 cards of our deck
     tower_level, tower_hp   our princesses' level; our [king, left, right] HP now, 0 = fallen
     foe_towers [1, 1, 0]    (optional) their king / left / right still standing, sides as WE see them: a fallen princess opens her pocket to us
     fall                    (optional) added to the damage for a princess we lose, five times that for the king
+    both                    (optional) answer [what our towers lose, what theirs lose] instead (no ``fall``)
     strict                  (optional) null when a play is refused or a troop lands elsewhere than asked, instead of playing on without it
     own [[card, x, y], ..]  our bodies already on the board
     plays [[card, x, y, tick], ..]   our plays, landing at that tick
@@ -60,9 +62,18 @@ class Arena:
         royale_runtime.activate()
         from royalegym.rust_engine import RustEngine
         self.engine = RustEngine(); self.battle = self.engine._battle
-        self.ids = {c.name: i for i, c in enumerate(self.engine.cards())}
+        self.ids = {c.name: i for i, c in enumerate(self.engine.cards())}; self.full_hp: dict = {}
         self.decode = msgspec.json.Decoder(_State).decode
         self.k_of_slot = self.engine.slot_of_k[0]                     # tower_hp goes in in the engine's own order
+
+    def body_hp(self, body: str, level: int, share: float) -> int:
+        """HP for ``share`` of a body's full HP (-1, the engine's "full", for 1)."""
+        if share >= 1: return -1
+        if (body, level) not in self.full_hp:
+            deck = [self.ids[c] for c in FILL[:8]]
+            self.battle.reset(0, [deck, deck], 0, START_TICK, [10000, 10000], None, [], unit_spawns=[(body, 1, 9 * TILE, 22 * TILE, -1, level, 0)])
+            self.full_hp[(body, level)] = next(e[8] for e in json.loads(self.battle.state_json())["entities"] if e[1] == 1 and e[4] < 0)
+        return max(1, round(self.full_hp[(body, level)] * share))
 
     def state(self):
         return self.decode(self.battle.state_json())
@@ -71,7 +82,7 @@ class Arena:
         b, ours = self.battle, list(f["levels"])
         first = list(dict.fromkeys(p[0] for p in f["plays"]))          # the cards to play go to the front of the hand
         deck = first + [c for c in ours if c not in first]
-        foe = [f["enemy"]] + [c for c in FILL if c != f["enemy"]]
+        foe = [f["enemy"]] * (f["enemy"] is not None) + [c for c in FILL if c != f["enemy"]]
         hp = [int(v) for v in f["tower_hp"]]
         spawns = [(0, self.ids[c], int(x * TILE), int(y * TILE), -1) for c, x, y in f.get("own", ())]
         setup = dict(levels=[[f["levels"][c] for c in deck], [f["enemy_level"]] * 8], tower_levels=[f["tower_level"], 11])
@@ -84,11 +95,21 @@ class Arena:
                 b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good + [s], **setup); good.append(s)
             except ValueError:
                 pass
+        foes = [(n, 1, int(x * TILE), int(y * TILE), self.body_hp(n, f["enemy_level"], share), f["enemy_level"], 0) for n, x, y, share in f.get("foes", ())]
+        if foes:
+            stand = []
+            for s in foes:                                             # as for our own: what the engine refuses is left out
+                try:
+                    b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good, unit_spawns=stand + [s], **setup); stand.append(s)
+                except ValueError:
+                    pass
+            setup["unit_spawns"] = stand
         b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good, **setup)
-        x, y = f["at"]
-        if b.step([(1, 0, int(x * TILE), int(y * TILE))], 0)[0][1] != 0:
-            raise ValueError("the enemy card cannot be played there")
-        before, now = list(self.state().players[0].tower_hp), 0
+        if f["enemy"] is not None:
+            x, y = f["at"]
+            if b.step([(1, 0, int(x * TILE), int(y * TILE))], 0)[0][1] != 0:
+                raise ValueError("the enemy card cannot be played there")
+        start = self.state().players; before, theirs, now = list(start[0].tower_hp), sum(start[1].tower_hp), 0
         for card, px, py, tick in f["plays"]:
             tick = max(now, int(tick)); b.step([], tick - now); now = tick
             r = b.step([(0, first.index(card), int(px * TILE), int(py * TILE))], 0)[0]          # refused (elixir, a tower's ground): it is simply not played
@@ -101,6 +122,7 @@ class Arena:
             if any(p > 0 >= q for p, q in zip(before, after)): break                      # a standing tower fell
             if not s.spells and not s.projectiles and not any(e.team == 1 and e.slot < 0 for e in s.entities): break
         lost = sum(before) - sum(max(q, 0) for q in after)
+        if f.get("both"): return [lost, theirs - sum(max(q, 0) for q in self.state().players[1].tower_hp)]
         return lost + int(f.get("fall", 0)) * sum((5 if s == 0 else 1) for s, (p, q) in enumerate(zip(before, after)) if p > 0 >= q)
 
 
