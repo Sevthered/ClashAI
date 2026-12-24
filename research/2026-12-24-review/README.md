@@ -42,3 +42,25 @@ None of the live faults shows in the auto28-30 logs (no lost link, no unconfirme
 4. **tau.** Since the fixes the model holds its elixir longer; re-tune on the new checkpoint, by damage per match.
 5. Split the 23% unseen damage (frames are saved) before any reader work.
 '''
+
+# Lead 2 tested offline: a simulator check on the defence (2026-12-24, 23:50)
+
+`defence_check.py` (candidates, simulate), `defence_report.py`. The 77 lone bridge attacks; a choice = one of the model's 4 best affordable cards on one of that card's 4 best cells. The
+chooser sees what the reader saw; the judge varies what it could not know (enemy tile +-1, landing +-0.3 s, enemy level +-1).
+
+| mean tower damage where the model plays in the first reads | nothing | model | random candidate | same card, best tile | card and tile | only if > 300 better |
+|---|---|---|---|---|---|---|
+| d256x4 (live), 50 attacks | 1875 | 637 | 1043 | 544 | 296 | **282** (19 overruled: 19 better, 0 worse) |
+| d256x6 at epoch 5, 52 attacks | 1867 | 764 | 1061 | 596 | 256 | **275** (24 overruled: 24 better, 0 worse) |
+
+- d256x4: -355 [-503, -214] a lone attack. Mostly the CARD, not the tile (Archers, X-Bow and Tesla instead of Knight and Skeletons); 3.9 elixir against 3.0 without the overrule rule.
+- Real-game evidence: 37 clean live attacks grouped by what the sim says of our real replies: fine (<= 150) 173 live damage (n 11), between 395 (12), bad (> 500) 782 (14);
+  fine v bad permutation p 0.0002. The 1.8 s delay was fitted on these same attacks.
+- Limits: judge and chooser are the same simulator; only one of our cards is simulated; lone attackers only; elixir after the defence and the counter-attack are not valued.
+- Cost live: ~16 candidates x 3 timings = 48 runs, about 0.1 s with 4 workers on the Mac.
+
+# Why training slowed by a quarter (2026-12-24)
+
+Not the clocks (1950 MHz, 72 C, no thermal limit; Afterburner +165 core, +200 memory, 100% power) and nothing else on the GPU. The card was full: each end-of-epoch evaluation left cached
+memory reserved, so Windows kept 1.27 GB of the trainer in system memory ("Shared Usage" of vmwp). 2,480 -> 1,910 rows/s from the first evaluation on; the same step in the 12-23 run.
+Fixed: `torch.cuda.empty_cache()` after each evaluation (`b9325dc`); restarted from the state saved 3 s earlier at 23:45: 2,439 rows/s.
