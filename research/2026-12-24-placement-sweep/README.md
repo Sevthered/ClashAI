@@ -92,3 +92,14 @@ The second phone needs its own device profile (`pipeline/live/devices/`) unless 
 The guard's Tesla v Hog Rider goes on corner (8,11) / (10,11), and a Hog sighting survives a lost read (1.3 s). Hog only: at Royal Hogs, Ram Rider and Battle Ram column 9 is better.
 `guard_replay.py auto24..29`, old v new guard on the same reads (with the memory still on for every win condition): 72 -> 80 forced answers, 6 earlier, 0 later. Not covered: a Tesla the model plays
 by itself on the first read of a Hog (5 of the 15 studied) keeps its own tile.
+
+# Two cards (2026-12-24, 21:37-21:50)
+
+`pairs.py` (a search: random, hill steps, then 9 timings per finalist), 614,203 simulations in 12 minutes on the Mac with 4 workers while the live agent played (its 0.5 s read
+interval did not move). `report_pairs.py data/pairs.jsonl data/all_box.jsonl data/all_mac.jsonl` prints the plays.
+
+- Of the 9 attacks no single card stops, 8 have a pair with <= 100 mean damage; the ninth is Goblin Party Hut (best 1,057). Of the 9 "mostly" ones 7 do; for Princess and Dart
+  Goblin a second card adds nothing: the first hit comes before anything lands.
+- Attacks stopped per pair (of 18): Knight + Tesla 14, Tesla + X-Bow 14 (10 elixir), Archers + Tesla 13, Knight + X-Bow 13, Archers + X-Bow 11, Skeletons + Tesla 9.
+- Fragile: Three Musketeers (Knight + Fireball mean 91, worst 204; Fireball + Log mean 91, worst 408).
+- A lone attacker on an empty board, 10 elixir in the bank, and a search that can miss plays. Not checked against the real game.
