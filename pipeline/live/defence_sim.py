@@ -1,0 +1,130 @@
+"""Simulator side of the defence check (pipeline.live.defence): plays short fights in RoyaleSim and says what our towers lose.
+
+Runs in the SIMULATOR's Python (royalesim + royalegym, no torch), started by ``defence.SimPool``:
+
+    ROYALE_RUNTIME=unpinned-linux <sim python> -m pipeline.live.defence_sim WORKERS
+
+One JSON object a line on stdin, ``{"id": n, "fights": [...]}``; one a line on stdout, ``{"id": n, "damage": [...]}`` (null = that fight could not be set up).
+A fight (all tiles in our own frame: column from the left, row from our back line, a tile's middle at +0.5):
+
+    enemy, at [x, y]        the attacking card (simulator name) and the tile it was played on, at tick 0
+    enemy_level, levels     its level; {our card: level} for the 8 cards of our deck
+    tower_level, tower_hp   our princesses' level; our [king, left, right] HP now, 0 = fallen
+    own [[card, x, y], ..]  our bodies already on the board
+    plays [[card, x, y, tick], ..]   our plays, landing at that tick
+    until                   (optional) stop at this tick; without it the fight runs until the attack is dead, a tower falls or 40 s have passed
+
+Same loop and the same numbers as research/2026-12-24-placement-sweep/fast.py (test_live_defence.py): reset and replay instead of loading a snapshot."""
+from __future__ import annotations
+
+import json
+import multiprocessing as mp
+import os
+import sys
+
+import msgspec
+
+TILE = 18000
+START_TICK, CHUNK, MAX_TICKS = 100, 20, 800          # no card may be played before tick 90; a fight is watched for 40 s at most
+FILL = ("Knight", "Archer", "Giant", "Fireball", "Musketeer", "MiniPekka", "Arrows", "Cannon", "Zap")
+
+
+class _Body(msgspec.Struct, array_like=True):
+    uid: int
+    team: int
+    kind: int
+    card: int
+    slot: int
+
+
+class _Player(msgspec.Struct):
+    tower_hp: list[int]
+
+
+class _State(msgspec.Struct):                        # only what a fight reads: the rest of the state is skipped, not decoded
+    players: list[_Player]
+    entities: list[_Body]
+    spells: list[msgspec.Raw]
+    projectiles: list[msgspec.Raw]
+
+
+class Arena:
+    """One engine, reset for every fight."""
+
+    def __init__(self):
+        from pipeline import royale_runtime
+        royale_runtime.activate()
+        from royalegym.rust_engine import RustEngine
+        self.engine = RustEngine(); self.battle = self.engine._battle
+        self.ids = {c.name: i for i, c in enumerate(self.engine.cards())}
+        self.decode = msgspec.json.Decoder(_State).decode
+        self.k_of_slot = self.engine.slot_of_k[0]                     # tower_hp goes in in the engine's own order
+
+    def state(self):
+        return self.decode(self.battle.state_json())
+
+    def fight(self, f: dict) -> int:
+        b, ours = self.battle, list(f["levels"])
+        first = list(dict.fromkeys(p[0] for p in f["plays"]))          # the cards to play go to the front of the hand
+        deck = first + [c for c in ours if c not in first]
+        foe = [f["enemy"]] + [c for c in FILL if c != f["enemy"]]
+        hp = [int(v) for v in f["tower_hp"]]
+        spawns = [(0, self.ids[c], int(x * TILE), int(y * TILE), -1) for c, x, y in f.get("own", ())]
+        setup = dict(levels=[[f["levels"][c] for c in deck], [f["enemy_level"]] * 8], tower_levels=[f["tower_level"], 11])
+        decks = [[self.ids[c] for c in deck], [self.ids[c] for c in foe[:8]]]
+        full = [[hp[s] for s in self.k_of_slot], [10 ** 5] * 3]
+        good = []
+        for s in spawns:                                               # a misread body the engine refuses (on water, in a tower) is left out
+            try:
+                b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good + [s], **setup); good.append(s)
+            except ValueError:
+                pass
+        b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good, **setup)
+        x, y = f["at"]
+        if b.step([(1, 0, int(x * TILE), int(y * TILE))], 0)[0][1] != 0:
+            raise ValueError("the enemy card cannot be played there")
+        before, now = list(self.state().players[0].tower_hp), 0
+        for card, px, py, tick in f["plays"]:
+            tick = max(now, int(tick)); b.step([], tick - now); now = tick
+            b.step([(0, first.index(card), int(px * TILE), int(py * TILE))], 0)          # refused (elixir, a tower's ground): it is simply not played
+        after = before
+        steps = MAX_TICKS // CHUNK if f.get("until") is None else max(0, int(f["until"]) - now) // CHUNK
+        for _ in range(steps):
+            b.step([], CHUNK); s = self.state(); after = s.players[0].tower_hp
+            if any(p > 0 >= q for p, q in zip(before, after)): break                      # a standing tower fell
+            if not s.spells and not s.projectiles and not any(e.team == 1 and e.slot < 0 for e in s.entities): break
+        return sum(before) - sum(max(q, 0) for q in after)
+
+
+_ARENA = None
+
+
+def _fight(f: dict):
+    global _ARENA
+    if _ARENA is None: _ARENA = Arena()
+    try:
+        return _ARENA.fight(f)
+    except (ValueError, KeyError):
+        return None
+
+
+def _warm(_):
+    return _fight(dict(enemy="Knight", at=[3.5, 17.5], enemy_level=11, levels={c: 11 for c in ("Knight", "Archer", "Tesla", "Xbow", "Skeletons", "ElectroSpirit", "Log", "Fireball")},
+                       tower_level=11, tower_hp=[4824, 3052, 3052], own=[], plays=[["Knight", 3.5, 9.5, 36]]))
+
+
+def main() -> int:
+    n = int(sys.argv[1]) if len(sys.argv) > 1 else 4
+    out, sys.stdout = sys.stdout, sys.stderr                           # nothing but answers on the pipe
+    with mp.get_context("spawn").Pool(n) as pool:
+        pool.map(_warm, range(n * 4), chunksize=1)
+        print(json.dumps({"ready": n}), file=out, flush=True)
+        for line in sys.stdin:
+            q = json.loads(line)
+            print(json.dumps({"id": q["id"], "damage": pool.map(_fight, q["fights"], chunksize=max(1, len(q["fights"]) // (n * 4)))}), file=out, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("ROYALE_RUNTIME", "unpinned-linux")
+    raise SystemExit(main())

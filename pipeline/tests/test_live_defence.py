@@ -1,0 +1,166 @@
+"""pipeline.live.defence: when it looks, what it asks, when it overrules, and that nothing it does can stop the model from playing."""
+import json
+import sys
+import time
+from types import SimpleNamespace as N
+
+import pytest
+
+from pipeline.live import defence as D
+
+U = lambda bab, side, col, row, held=False: N(bab=bab, side=side, x=col / 18, y=1 - row / 32, held=held)
+HOG = [U("hog_rider", 1, 3.5, 17.6)]
+FULL, UP = (1.0,) * 6, (True,) * 6
+KNIGHT = dict(play=True, card="knight", x=3.5 / 18, y=1 - 13.5 / 32, rule="wincon")
+OPTS = [dict(card="knight", x=3.5, y=13.5, cost=3), dict(card="tesla", x=8.0, y=11.0, cost=4), dict(card="archers", x=6.5, y=8.5, cost=3), dict(card="x_bow", x=9.5, y=9.5, cost=6)]
+
+
+def check(loss, mode="on", delay=0.0, asked=None, clock=None):
+    """``loss``: our card -> damage."""
+    def ask(fights, timeout):
+        if asked is not None: asked.append(fights)
+        if delay > timeout: return None
+        inv = {v: k for k, v in D.SIM_CARD.items()}
+        return [loss[inv[f["plays"][0][0]]] for f in fights]
+    c = D.DefenceCheck(ask, mode=mode, **({"clock": clock} if clock else {})); c.new_match()
+    return c
+
+
+def seen(c, units=HOG, t=10.0, frac=FULL, alive=UP):
+    c.watch(t, units, frac, alive); return c
+
+
+LOSS = dict(knight=951, tesla=0, archers=634, x_bow=0)
+
+
+def test_a_clearly_better_choice_of_the_model_replaces_its_play():
+    asked = []; c = seen(check(LOSS, asked=asked))
+    opt, rec = c.review(10.0, KNIGHT, lambda: OPTS)
+    assert opt["card"] == "tesla" and rec["acted"] and rec["model"][-1] == 951                       # X-Bow is as good and dearer
+    f = asked[0][0]
+    assert f["enemy"] == "HogRider" and f["at"] == [3.5, 17.5] and f["enemy_level"] == 11 and f["plays"] == [["Knight", 3.5, 13.5, 36]]
+    assert len(asked[0]) == 4 and {p["plays"][0][3] for p in asked[1]} == {31, 41}                   # its own play is asked once; the finals again early and late
+
+
+def test_a_dearer_card_must_save_more():
+    go = lambda k, x: seen(check(dict(knight=k, tesla=2000, archers=2000, x_bow=x))).review(10.0, KNIGHT, lambda: OPTS)[0]
+    assert go(590, 0) is None and go(610, 0)["card"] == "x_bow"                                      # 300 + 3 elixir x 100
+    cheap = seen(check(dict(LOSS, tesla=250, archers=200))).review(10.0, KNIGHT, lambda: OPTS)[0]
+    assert cheap["card"] == "archers"                                                                # X-Bow 0 + 300, Tesla 250 + 100, Archers 200
+
+
+def test_a_small_gain_leaves_the_model_alone():
+    opt, rec = seen(check(dict(LOSS, knight=317, tesla=100, x_bow=100))).review(10.0, KNIGHT, lambda: OPTS)
+    assert opt is None and not rec.get("would_swap") and "failed" not in rec
+
+
+@pytest.mark.parametrize("mode,match,acts", [("off", 1, False), ("shadow", 1, False), ("on", 2, True), ("alternate", 1, True), ("alternate", 2, False)])
+def test_modes(mode, match, acts):
+    c = check(LOSS, mode=mode); c.match = match
+    opt, rec = seen(c).review(10.0, KNIGHT, lambda: OPTS)
+    assert (opt is not None) == acts == rec["acted"] and rec["would_swap"]
+
+
+def test_an_attacker_the_simulator_is_not_proven_on_is_only_logged():
+    opt, rec = seen(check(LOSS), [U("prince", 1, 3.5, 17.6)]).review(10.0, KNIGHT, lambda: OPTS)
+    assert opt is None and rec["would_swap"] and not rec["acted"] and not rec["tested"]
+
+
+def test_when_it_does_not_look():
+    none = (None, None)
+    assert check(LOSS).review(10.0, KNIGHT, lambda: OPTS) == none                                    # nothing seen
+    assert seen(check(LOSS), HOG + [U("witch", 1, 9, 25)]).review(10.0, KNIGHT, lambda: OPTS) == none  # not alone
+    assert seen(check(LOSS), [U("hog_rider", 1, 3.5, 12.0)]).review(10.0, KNIGHT, lambda: OPTS) == none  # first seen past the river
+    assert seen(check(LOSS)).review(10.0, dict(KNIGHT, play=False), lambda: OPTS) == none            # the model waits
+    assert seen(check(LOSS)).review(10.0, dict(KNIGHT, rule="barrel"), lambda: OPTS) == none
+    assert seen(check(LOSS)).review(12.5, KNIGHT, lambda: OPTS) == none                              # too late: the board has moved on
+    c = seen(check(LOSS)); c.watch(10.5, HOG + [U("bat", 1, 9, 20)], FULL, UP); assert c.review(10.5, KNIGHT, lambda: OPTS) == none      # company arrived
+    c = seen(check(LOSS)); c.played(); assert c.review(10.5, KNIGHT, lambda: OPTS) == none           # already answered
+    c = seen(check(LOSS)); c.new_match(); assert c.review(10.5, KNIGHT, lambda: OPTS) == none
+
+
+def test_a_hog_seen_again_is_the_same_attack():
+    c = seen(check(LOSS)); c.watch(10.5, [], FULL, UP); c.watch(11.0, HOG, FULL, UP)                 # one lost read
+    assert c.attack.t0 == 10.0
+    c.watch(20.0, HOG, FULL, UP); assert c.attack.t0 == 20.0
+
+
+def test_the_fight_carries_the_real_towers_and_our_bodies():
+    asked = []; c = check(LOSS, asked=asked); c.tower_level = 9
+    seen(c, HOG + [U("archer", 0, 5.0, 16.4), U("tower", 0, 1, 1), U("knight", 1, 4, 18, held=True)], frac=(None, .5, 0.0, 1, 1, 1), alive=(True, True, False, True, True, True))
+    c.review(10.5, KNIGHT, lambda: OPTS); f = asked[0][0]
+    assert f["tower_hp"] == [4824, 1267, 0] and f["own"] == [["Archer", 5.0, 17.6]] and f["plays"][0][3] == 46      # not in the river; 0.5 s later
+
+
+def test_no_answer_in_time_or_a_failed_fight_leaves_the_model_alone():
+    opt, rec = seen(check(LOSS, delay=9)).review(10.0, KNIGHT, lambda: OPTS); assert opt is None and "failed" in rec
+    c = seen(D.DefenceCheck(lambda f, t: [None] * len(f), mode="on")); opt, rec = c.review(10.0, KNIGHT, lambda: OPTS); assert opt is None and "failed" in rec
+
+
+def test_the_budget_is_shared_by_both_rounds():
+    now = [0.0]; left = []
+    def ask(f, timeout): left.append(timeout); now[0] += 0.3; return [951] + [0] * (len(f) - 1)
+    c = seen(D.DefenceCheck(ask, mode="on", clock=lambda: now[0])); c.review(10.0, KNIGHT, lambda: OPTS)
+    assert left == pytest.approx([D.BUDGET_S, D.BUDGET_S - 0.3])
+
+
+FAKE = "import sys,json,time\nprint(json.dumps({'ready':1}),flush=True)\nfor l in sys.stdin:\n q=json.loads(l); m=q['fights'][0]\n if m=='die': sys.exit(1)\n time.sleep(m); print(json.dumps({'id':q['id'],'damage':[q['id']]}),flush=True)\n"
+
+
+def test_the_pool_survives_slow_and_dead_simulators():
+    p = D.SimPool(argv=[sys.executable, "-c", FAKE]); assert p.start(10)
+    assert p.ask([0], 2) == [1]
+    t = time.monotonic(); assert p.ask([0.6], 0.1) is None and time.monotonic() - t < 0.3
+    assert p.ask([0], 3) == [3]                                                                      # not the late answer to question 2
+    assert p.ask(["die"], 2) is None and p.ask([0], 1) is None and p.error
+    p.close()
+    q = D.SimPool(argv=["/no/such/python"]); assert not q.start(1) and q.ask([0], 1) is None
+    q = D.SimPool(argv=[sys.executable, "-c", "import time; time.sleep(9)"]); assert not q.start(0.5); assert q.proc.poll() is not None
+
+
+def test_levels_from_the_battle_log(tmp_path):
+    f = tmp_path / "b.jsonl"; card = lambda n, l, m: dict(name=n, level=l, maxLevel=m)
+    row = lambda t, l: json.dumps(dict(type="PvP", battleTime=t, team=[dict(cards=[card("Fireball", l, 14), card("Knight", 12, 16)], supportCards=[card("Tower Princess", 10, 16)])]))
+    f.write_text(row("20261224T2", 10) + "\n" + row("20261224T1", 8) + "\n")
+    lv, tower = D.read_levels(f); assert (lv["Fireball"], lv["Tesla"], tower) == (12, D.LEVELS["Tesla"], 10)
+    assert D.read_levels(tmp_path / "none") == (D.LEVELS, 9)
+
+
+def test_in_the_real_loop(monkeypatch, tmp_path):
+    """run_live end to end on the scripted phone of test_live_loop: the swapped card is the one tapped, logged and booked; a simulator that does not start changes nothing."""
+    import pipeline.live.agent as A
+    import pipeline.live.perception as P
+    from pipeline.tests import test_live_loop as L
+    hog = lambda t: [N(bab="hog_rider", side=1, x=3.5 / 18, y=1 - 17.6 / 32, held=False)] if 20 <= t < 22 else []
+    real_read = P.Reads
+    monkeypatch.setattr(P, "Reads", lambda *a: real_read(*a[:9], units=hog(a[3] or 0)))
+    monkeypatch.setattr(A, "_jsonable", lambda r: {"t_sec": r.t_sec})
+    started = []
+
+    class Pool:
+        error = "test"
+
+        def __init__(self, n, log=None): self.ok = started.append(n) or len(started) == 1
+
+        def start(self): return self.ok
+
+        def ask(self, fights, timeout): return [900 if f["plays"][0][0] == "Knight" else 0 for f in fights]
+
+        def close(self): started.append("closed")
+    monkeypatch.setattr(D, "SimPool", Pool)
+    main, make = A.main, {}
+
+    def with_options(argv):                                                                          # the fake policy of test_live_loop, plus the two new methods
+        pol = A.LivePolicy
+        pol.options = lambda self, r: [dict(card="tesla", slot=1, cell=7, x=8.0, y=11.0, cost=4)]
+        pol.swap = lambda self, d, r, o: dict(d, card=o["card"], hand_pos=1, tap=[.1, .2], swapped_from=[d["card"]])
+        return main(argv)
+    monkeypatch.setattr(A, "main", with_options)
+    for n, acted in ((1, True), (2, False)):
+        d = tmp_path / str(n); d.mkdir()
+        _, ev, taps, _ = L.play(monkeypatch, d, lambda t: ("battle", t), 40.0, "--defence-check", "on", wants=lambda t: 20.4 < t < 21.2)
+        plays = [e for e in ev if e.get("decision", {}).get("play")]
+        assert plays and [t for t, k in taps if k == "card"]
+        assert (plays[0]["decision"]["card"], bool(plays[0].get("defence", {}).get("acted"))) == (("tesla", True) if acted else ("knight", False))
+        assert all("defence" not in e for e in plays[1:])                                            # one look an attack
+    assert "closed" in started

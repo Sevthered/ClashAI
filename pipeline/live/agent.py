@@ -579,6 +579,7 @@ class LivePolicy:
                 allowed[d["slot"]] = False                      # the model picks again without the Log, or waits
                 d = self.E.live_decide(self.policy, enc, heads, p, allowed, tau=self.tau, stalled=False,
                                        device=self.device)
+        self._fwd = (enc, heads, allowed)                              # what options() ranks: this read's forward pass and playable cards
         if reads.elixir is None:
             d = dict(d, why="elixir_unread")
         d = dict(d, p_gate=round(p, 4), tick=tick, allowed=allowed.astype(int).tolist(), opp_elixir=round(float(opp_elixir), 2),
@@ -614,6 +615,45 @@ class LivePolicy:
             d.update(x=round(x, 4), y=round(y, 4), tap=[round(tx, 4), round(ty, 4)], card=card, hand_pos=reads.hand.index(card))
             self._pending.append(lambda pos=d["hand_pos"], c=card: self._slot_played(pos, c))
         return d
+
+
+    def options(self, reads, top_cards: int = 4, top_cells: int = 4, apart: float = 1.5) -> list[dict]:
+        """The model's own best alternatives at the read ``decide`` was just called on: its ``top_cards`` best playable cards, each on its ``top_cells`` best places at
+        least ``apart`` tiles from one another. In its order: [{card, slot, cell, x, y (tiles, from the left / OUR back line), cost}]."""
+        import torch
+        from pipeline.model_v3 import cell_xy
+        enc, heads, allowed = self._fwd
+        card_of = {s: k for k, s in self.slot_of_bab.items()}
+        lg = np.where(allowed, heads["card"][0].float().cpu().numpy(), -np.inf)
+        out = []
+        for slot in [int(s) for s in np.argsort(-lg) if allowed[s]][:top_cards]:
+            card = card_of[slot]
+            with torch.no_grad():
+                cells = self.policy.cell_logits(enc, torch.tensor([slot], device=self.device))[0].float().cpu().numpy()
+            got: list[tuple[float, float]] = []
+            for cell in np.argsort(-cells)[:400]:
+                x, y = cell_xy(int(cell), self.grid)
+                if card == "the_log" and self.log_guard:               # the same two rules as the model's own Log
+                    if not log_has_target(reads.units, x * 18, y * 32, self.flying):
+                        continue
+                    y = max(y, log_aim_y(reads.units, x * 18, y * 32, self.flying, self.speed) / 32)
+                x, y = snap_tap(card, x, y)
+                if any(max(abs(x * 18 - gx), abs(y * 32 - gy)) < apart for gx, gy in got):
+                    continue
+                got.append((x * 18, y * 32))
+                out.append(dict(card=card, slot=slot, cell=int(cell), x=x * 18, y=32 - y * 32, cost=self.costs[slot]))
+                if len(got) == top_cells:
+                    break
+        return out
+
+    def swap(self, d: dict, reads, opt: dict) -> dict:
+        """``d`` (a play ``decide`` returned) with ``opt`` of ``options()`` in its place. The guards' bookkeeping of ``d`` stays: its threat is answered, by another card."""
+        x, y, pos = opt["x"] / 18, 1 - opt["y"] / 32, reads.hand.index(opt["card"])
+        tx, ty = tap_point(opt["card"], x, y)
+        self._pending = self._pending[:-1] + [lambda: self._slot_played(pos, opt["card"])]          # the last one is always the played slot
+        out = {k: v for k, v in d.items() if k not in ("hog_tesla", "log_aim_from", "log_guard_blocked_cell")}
+        out.update(slot=opt["slot"], cell=opt["cell"], card=opt["card"], hand_pos=pos, x=round(x, 4), y=round(y, 4), tap=[round(tx, 4), round(ty, 4)], swapped_from=[d["card"], d["x"], d["y"]])
+        return out
 
 
 # The Log rolls ~10 tiles from where it lands toward the enemy side, 3.9 tiles wide, and hits only ground units and
@@ -821,6 +861,16 @@ def run_live(a) -> int:
     profile = load_device(a.device)
     warp = device_warp(profile, OC.load_deck("xbow30"))
     log = open(a.log, "a", encoding="utf-8")
+    pool, defence = None, None
+    if a.defence_check != "off":
+        from .defence import DefenceCheck, SimPool, read_levels
+        pool = SimPool(a.defence_workers, log=Path(a.log).with_suffix(".sim.err"))
+        if pool.start():
+            levels, tower = read_levels()
+            defence = DefenceCheck(pool.ask, mode=a.defence_check, levels=levels, tower_level=tower)
+            print(f"defence check: {a.defence_check}, our levels {levels}, towers {tower}", flush=True)
+        else:                                            # never a reason not to play
+            print(f"defence check OFF: the simulator did not start ({pool.error})", flush=True)
     matches = 0
     with PhoneLink(lambda: ScrcpyLink(max_size=1280, control=not a.dry_run), FrameSource) as src:
         try:
@@ -957,6 +1007,8 @@ def run_live(a) -> int:
                         nav.match_started()
                         in_match, towers = True, TowerTracker(my_king_max=MY_KING_FULL, late_start=r.t_sec > LATE_START_S)
                         pol.new_match()
+                        if defence is not None:
+                            defence.new_match()
                         if bw is not None:
                             bw.reset()
                         opp.reset()
@@ -982,6 +1034,8 @@ def run_live(a) -> int:
                         took = r.hand[upos] != ud["card"] and sum(c is not None for j, c in enumerate(r.hand) if j != upos) >= 2
                         urec.update(accepted=took, link_lost=True)
                         if took:
+                            if defence is not None:
+                                defence.played()
                             pol.done.append((ud["tick"], ud["slot"], ud["x"], ud["y"]))
                             pol.confirm()
                             if bw is not None and ud.get("rule") == "barrel":
@@ -1000,10 +1054,19 @@ def run_live(a) -> int:
                     led = pol.lead(r)                                   # after the counter / spells: they track measured
                     n_held = pol.coast(r, hold=a.coast)
                     n_own = pol.show_own(r)
-                    d = pol.decide(r, frac, alive, oe, barrel=bt)
+                    d, drec = pol.decide(r, frac, alive, oe, barrel=bt), None
+                    if defence is not None:
+                        defence.watch(now, r.units, frac, alive)
+                        opt, drec = defence.review(now, d, lambda: pol.options(r))
+                        if opt is not None:
+                            d = pol.swap(d, r, opt)
                     rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held, "own_shown": n_own, "t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                            "decision": d, "opp_cycle": opp.cycle.state(),
                            "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
+                    if drec is not None:
+                        rec["defence"] = drec
+                        if drec.get("would_swap"):
+                            print(f"t={r.t_sec:.0f} defence v {drec['attack']}: {drec['model']} -> {drec['pick']} {'PLAYED' if drec['acted'] else '(logged only)'} {drec['ms']} ms", flush=True)
                     if renamed:
                         rec["renamed"] = renamed                         # [read name, name used]
                     if d["play"] and not a.dry_run and not fg.official():
@@ -1034,6 +1097,8 @@ def run_live(a) -> int:
                         if not ok:
                             pol.played = []                              # it may have landed late: the cycle count is no longer known
                         if ok:
+                            if defence is not None:
+                                defence.played()
                             pol.done.append((d["tick"], d["slot"], d["x"], d["y"]))
                             pol.confirm()
                             if bw is not None and d.get("rule") == "barrel":
@@ -1064,12 +1129,18 @@ def run_live(a) -> int:
             if a.save_frames and "saver" in locals() and saver is not None:
                 saver.stop()
                 print(f"saved {saver.n} frames -> {a.save_frames}", flush=True)
+            if pool is not None:
+                pool.close()
             log.close()
     return 0
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--defence-check", choices=("off", "shadow", "on", "alternate"), default="off",
+                    help="simulate the model's own alternatives before its first answer to a lone attack (pipeline.live.defence): shadow = log only, "
+                         "on = swap when clearly better, alternate = on in odd matches, shadow in even ones")
+    ap.add_argument("--defence-workers", type=int, default=4)
     ap.add_argument("--ckpt", type=Path, default=Path("models/gen_sweep_d256x4_s0.pt"),
                     help="live policy: the d256x4 generalist (owner, 2026-12-22). The X-Bow fine-tune "
                          "gen_ft_gen_d256x6_e12_s0_s0.pt ties it under realistic reader noise in the sim and spends more "
