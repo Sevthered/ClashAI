@@ -52,3 +52,18 @@ No evolutions. Tiles are (column, row), left lane, row 0 = our back line, row 14
   for ~1.5 s, then jumped to 0.83-0.99 with the Hog over the bridge.
 - Row 14 (at the river) is the dangerous one when late: (9,14) 2566 against (8,11) 444 at 1.3-2.2 s.
 - Other replies (Princess, Battle Ram, Royal Hogs): 1-6 attacks per card, too few to say.
+
+# Faster sweeps, and why the Tesla is late (2026-12-24, 21:00-21:20)
+
+- **5x faster, same numbers.** `fast.py`: reset and replay (0.19 ms + 12.8 us a tick) instead of loading a snapshot (2.4 ms of JSON parsing); stop when a tower
+  falls; 14 workers. `fast.py check table.json 4`: 38,412 placements, 0 differ (a lost tower compares as lost), on the box AND on the Mac.
+  Box ~1,000/s next to training, Mac M1 Pro ~1,500-1,900/s; 485/s before. Core scaling on the box: 8 workers 1,411, 16 workers 1,826.
+- The Mac runs the same simulator: `~/.cache/clashai-sim/venv` (royalesim 0.1.73, royalegym 0.1.38), `ROYALE_RUNTIME=unpinned-linux`.
+- `sweep_all.py`: our 8 cards against every card in the game, resumable, split over machines by percent. `report_all.py` reads it.
+- **The live win-condition guard already forces an answer to a Hog** (`pipeline/live/guards.py`), so the fix is in its numbers, not a new rule:
+  1. *Where:* `PULL_DX, PULL_Y, PULL_R = 2.5, 21, 3` aims at engine tile (6.5, 11) and lets the model choose within 3 tiles: it takes column 9 every time.
+     Mean damage over the 39 Hogs: (9,11) 341, (9,14) 856, (8,11) 154.
+  2. *When:* `WinconWatch` needs the Hog on two reads IN A ROW, and the reader often drops it for one. `guard_delay.py`: remembering a sighting for 1.3 s fires within
+     1.1 s in 23 of 39 instead of 19, and speeds up 3 of the 5 late Tesla cases (one attack gets later: the matching needs care).
+- **The retrain does not fix it so far.** `hog_replay.py CKPT TAU` feeds the logged reads to a checkpoint. d256x4 repeats its live replies. d256x6 at epoch 3 has the
+  same late gates (0.01-0.4 for 1.5 s, then 0.78-0.93), and plays Tesla within 1.1 s in 5 of 20 (d256x4: 10 of 20). Run it again on the final checkpoint.
