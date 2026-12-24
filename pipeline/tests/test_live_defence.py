@@ -75,6 +75,8 @@ def test_when_it_does_not_look():
     assert seen(check(LOSS)).review(10.0, dict(KNIGHT, rule="barrel"), lambda: OPTS) == none
     assert seen(check(LOSS)).review(12.5, KNIGHT, lambda: OPTS) == none                              # too late: the board has moved on
     c = seen(check(LOSS)); c.watch(10.5, HOG + [U("bat", 1, 9, 20)], FULL, UP); assert c.review(10.5, KNIGHT, lambda: OPTS) == none      # company arrived
+    c = check(LOSS); c.watch(9.8, [U("witch", 1, 9, 25)], FULL, UP); assert seen(c).review(10.0, KNIGHT, lambda: OPTS) == none      # one read ago she was there
+    assert seen(check(LOSS), HOG + [U("witch", 1, 9, 25, held=True)]).review(10.0, KNIGHT, lambda: OPTS) == none                     # carried through a lost read
     c = seen(check(LOSS)); c.played(); assert c.review(10.5, KNIGHT, lambda: OPTS) == none           # already answered
     c = seen(check(LOSS)); c.new_match(); assert c.review(10.5, KNIGHT, lambda: OPTS) == none
 
@@ -87,9 +89,10 @@ def test_a_hog_seen_again_is_the_same_attack():
 
 def test_the_fight_carries_the_real_towers_and_our_bodies():
     asked = []; c = check(LOSS, asked=asked); c.tower_level = 9
-    seen(c, HOG + [U("archer", 0, 5.0, 16.4), U("tower", 0, 1, 1), U("knight", 1, 4, 18, held=True)], frac=(None, .5, 0.0, 1, 1, 1), alive=(True, True, False, True, True, True))
+    seen(c, HOG + [U("archer", 0, 5.0, 16.4), U("tower", 0, 1, 1)], frac=(None, .5, 0.0, 1, 1, 1), alive=(True, True, False, True, False, True))
     c.review(10.5, KNIGHT, lambda: OPTS); f = asked[0][0]
     assert f["tower_hp"] == [4824, 1267, 0] and f["own"] == [["Archer", 5.0, 17.6]] and f["plays"][0][3] == 46      # not in the river; 0.5 s later
+    assert f["foe_towers"] == [1, 0, 1] and f["strict"] and f["fall"] == D.FALL
 
 
 def test_no_answer_in_time_or_a_failed_fight_leaves_the_model_alone():
@@ -111,11 +114,44 @@ def test_the_pool_survives_slow_and_dead_simulators():
     p = D.SimPool(argv=[sys.executable, "-c", FAKE]); assert p.start(10)
     assert p.ask([0], 2) == [1]
     t = time.monotonic(); assert p.ask([0.6], 0.1) is None and time.monotonic() - t < 0.3
-    assert p.ask([0], 3) == [3]                                                                      # not the late answer to question 2
+    assert p.ask([0], 3) is None; time.sleep(0.6); assert p.ask([0], 3) == [3]                       # one question at a time; never the late answer to question 2
+    t = time.monotonic(); assert p.ask([1.5], 0.1) is None
+    for _ in range(200): assert p.ask([0], 0.01) is None                                             # nothing more goes into the pipe while one is open
+    assert time.monotonic() - t < 1.0
+    time.sleep(1.7); assert p.ask([0], 2) == [5]
     assert p.ask(["die"], 2) is None and p.ask([0], 1) is None and p.error
     p.close()
     q = D.SimPool(argv=["/no/such/python"]); assert not q.start(1) and q.ask([0], 1) is None
     q = D.SimPool(argv=[sys.executable, "-c", "import time; time.sleep(9)"]); assert not q.start(0.5); assert q.proc.poll() is not None
+
+
+def test_a_stuck_simulator_is_ended(monkeypatch):
+    monkeypatch.setattr(D, "HUNG_S", 0.2)
+    p = D.SimPool(argv=[sys.executable, "-c", FAKE]); assert p.start(10) and p.ask([60], 0.05) is None
+    time.sleep(0.3); assert p.ask([0], 1) is None and "stuck" in p.error and p.proc.wait(3) is not None
+
+
+@pytest.fixture(scope="module")
+def sim():
+    if not D.SIM_PYTHON.exists(): pytest.skip("no simulator on this machine")
+    p = D.SimPool(1); assert p.start(60), p.error
+    yield lambda **k: p.ask([{**dict(enemy="HogRider", at=[3.5, 17.5], enemy_level=11, levels=D.LEVELS, tower_level=9, tower_hp=[4824, 2534, 2534], own=[], plays=[]), **k}], 30)[0]
+    p.close()
+
+
+def test_the_real_simulator(sim):
+    assert sim() == 2534 and sim(plays=[["Tesla", 8, 11, 36]]) == 0
+    assert sim(tower_hp=[4824, 250, 2534]) == 250 and sim(tower_hp=[4824, 250, 2534], fall=1500) == 1750      # a tower about to fall is worth more than its last HP
+    assert sim(at=[14.5, 17.5], tower_hp=[4824, 250, 2534], fall=1500) == 2534 + 1500                         # the other lane: that tower
+    assert sim(enemy="Nope") is None and sim(enemy="Knight", at=[9.5, 16.0]) is None
+
+
+def test_the_pocket_opens_only_with_their_tower_down(sim):
+    pocket = dict(plays=[["Knight", 3.5, 20.5, 36]], strict=True)
+    assert sim(**pocket) is None and sim(**pocket, foe_towers=[1, 1, 0]) is None                              # it would land on our side instead
+    assert sim(**pocket, foe_towers=[1, 0, 1]) is not None
+    right = dict(plays=[["Knight", 14.5, 20.5, 36]], strict=True)
+    assert sim(**right, foe_towers=[1, 1, 0]) is not None and sim(**right, foe_towers=[1, 0, 1]) is None
 
 
 def test_levels_from_the_battle_log(tmp_path):
@@ -138,9 +174,7 @@ def test_in_the_real_loop(monkeypatch, tmp_path):
     started = []
 
     class Pool:
-        error = "test"
-
-        def __init__(self, n, log=None): self.ok = started.append(n) or len(started) == 1
+        def __init__(self, n, log=None): self.ok = started.append(n) or len(started) == 1; self.error = None if self.ok else "test"
 
         def start(self): return self.ok
 
@@ -164,3 +198,40 @@ def test_in_the_real_loop(monkeypatch, tmp_path):
         assert (plays[0]["decision"]["card"], bool(plays[0].get("defence", {}).get("acted"))) == (("tesla", True) if acted else ("knight", False))
         assert all("defence" not in e for e in plays[1:])                                            # one look an attack
     assert "closed" in started
+
+
+def test_a_check_that_can_only_log_taps_first_and_a_dead_simulator_is_reported(monkeypatch, tmp_path):
+    import pipeline.live.agent as A
+    import pipeline.live.perception as P
+    from pipeline.tests import test_live_loop as L
+    real_read, order = P.Reads, []
+    monkeypatch.setattr(P, "Reads", lambda *a: real_read(*a[:9], units=[N(bab="hog_rider", side=1, x=3.5 / 18, y=1 - 17.6 / 32, held=False)] if 20 <= (a[3] or 0) % 40 < 22 else []))
+    monkeypatch.setattr(A, "_jsonable", lambda r: {"t_sec": r.t_sec})
+
+    class Pool:
+        error = None
+
+        def __init__(self, n, log=None): pass
+
+        def start(self): return True
+
+        def ask(self, fights, timeout):
+            order.append("sim"); Pool.error = "died" if len(order) > 4 else None
+            return [900 if f["plays"][0][0] == "Knight" else 0 for f in fights]
+
+        def close(self): pass
+    monkeypatch.setattr(D, "SimPool", Pool)
+    main = A.main
+
+    def go(argv):
+        A.LivePolicy.options = lambda self, r: [dict(card="tesla", slot=1, cell=7, x=8.0, y=11.0, cost=4)]
+        import pipeline.live.control as K
+        real_play = K.Controller.play
+        K.Controller.play = lambda self, *a: (order.append("tap"), real_play(self, *a))[1]
+        return main(argv)
+    monkeypatch.setattr(A, "main", go)
+    _, ev, _, _ = L.play(monkeypatch, tmp_path, lambda t: ("battle", t), 75.0, "--defence-check", "shadow", wants=lambda t: 20.4 < t < 20.9 or 60.4 < t < 60.9)
+    assert order[:3] == ["tap", "sim", "sim"]
+    plays = [e for e in ev if e.get("decision", {}).get("play")]
+    assert plays[0]["defence"]["would_swap"] and not plays[0]["defence"]["acted"] and plays[0]["decision"]["card"] == "knight"
+    off = [e for e in ev if e.get("event") == "defence_off"]; assert len(off) == 1 and off[0]["error"] == "died"

@@ -64,3 +64,19 @@ chooser sees what the reader saw; the judge varies what it could not know (enemy
 Not the clocks (1950 MHz, 72 C, no thermal limit; Afterburner +165 core, +200 memory, 100% power) and nothing else on the GPU. The card was full: each end-of-epoch evaluation left cached
 memory reserved, so Windows kept 1.27 GB of the trainer in system memory ("Shared Usage" of vmwp). 2,480 -> 1,910 rows/s from the first evaluation on; the same step in the 12-23 run.
 Fixed: `torch.cuda.empty_cache()` after each evaluation (`b9325dc`); restarted from the state saved 3 s earlier at 23:45: 2,439 rows/s.
+
+# The defence check, built (2026-12-25, `pipeline/live/defence.py`, `defence_sim.py`; `--defence-check off|shadow|on|alternate`, default off)
+
+Before the model's FIRST answer to a LONE attack is tapped, the simulator plays the model's own 4 best cards on their 4 best places (as `LivePolicy.options` ranks them) and swaps the play
+only when that saves > 300 tower damage, plus 100 for each extra elixir; losing a princess counts 1,500 beyond her HP. 25 ms typical, 73 ms worst of 124; the model never waits more than 0.45 s.
+
+- **Which attackers.** `sim_v_live.py`, 145 clean lone attacks, 12 s window. Hog Rider / Princess / Battle Ram / Royal Hogs (delay fitted on them): sim 381, live 482, rank correlation 0.59.
+  Every other attacker (n 106, never used for fitting): 165 against 146, so right on average, but rank correlation 0.22. So it acts on the four and only logs the rest.
+- **On 88 logged matches through the real code** (`defence_replay.py`; judged in worlds it did not see): the four, 25 answers: d256x4 751 -> 346, 12 swaps, 11 better, 0 worse; d256x6 epoch 6
+  575 -> 302, 12 swaps, 11 better, 0 worse. Logged only: 408 -> 163 and 440 -> 228.
+- **It acts rarely: 12 swaps in 88 matches.** ~115 HP saved a match of ~4,500 lost (2-3%); with every attacker enabled ~5%. A win-rate effect cannot be seen in tens of matches. The way to a large
+  effect is attacks that are not alone, which needs a board with several enemies, their HP, and a new comparison with live damage.
+- Judge and chooser share a simulator: the live gain is probably smaller.
+- Fresh-context review (8 findings): fixed a freeze when the simulator hangs, company lost for one read, the worth of a falling tower, pocket plays, and shadow mode now taps first.
+  Not a fault: Fireball level 10 is right for the validation matches (12 only since 2026-12-24 21:34 local).
+- Video test: `defence_video.py` runs run_live on saved frames.

@@ -32,6 +32,9 @@ TESTED = {"hog_rider": ("HogRider", 11), "princess": ("Princess", 10), "battle_r
 LOGGED = {"mega_knight": ("MegaKnight", 10), "prince": ("Prince", 10), "minipekka": ("MiniPekka", 10), "knight": ("Knight", 10), "barbarian": ("Barbarians", 11), "bandit": ("Assassin", 10), "witch": ("Witch", 10),
           "valkyrie": ("Valkyrie", 10), "dark_prince": ("DarkPrince", 10), "goblin_giant": ("GoblinGiant", 10), "pekka": ("Pekka", 10), "ram_rider": ("RamRider", 10), "royal_giant": ("RoyalGiant", 10),
           "elite_barbarian": ("AngryBarbarians", 10), "bowler": ("Bowler", 10), "wizard": ("Wizard", 10), "musketeer": ("Musketeer", 10), "giant": ("Giant", 10), "golem": ("Golem", 10), "balloon": ("Balloon", 10)}
+COMPANY_S = 1.2                                      # an enemy seen this recently (or carried through a lost read) is still there: the attack is not alone
+FALL = 1500                                          # what losing a princess is worth beyond her HP (a judgement: a crown, and her lane opens); the king five times that
+HUNG_S = 5.0                                         # a question unanswered this long: the simulator is stuck, and is ended
 GAP_S, ROWS, FIRST_S = 6.0, (16.4, 18.7), 2.1        # a fresh sight at the river's edge (rows from our back line); the first answer within this long of it
 LAG_S = 1.8                                          # decision -> landing, counted from the enemy's first sight (lag_check.py, sim_v_live.py)
 GAIN, JITTER = 300.0, 5                              # damage that must be saved to overrule; ticks early / late
@@ -61,6 +64,7 @@ class SimPool:
     def __init__(self, workers: int = 4, python: Path = SIM_PYTHON, log: Optional[Path] = None, argv: Optional[Sequence[str]] = None):
         self.argv = list(argv) if argv else [str(python), "-m", "pipeline.live.defence_sim", str(workers)]
         self.log, self.proc, self.answers, self.n, self.error = log, None, queue.Queue(), 0, None
+        self.open_since: Optional[float] = None                         # when the question still unanswered was asked
 
     def start(self, timeout: float = 30.0) -> bool:
         try:
@@ -84,13 +88,22 @@ class SimPool:
 
     def ask(self, fights: list, timeout: float) -> Optional[list]:
         if self.error or self.proc is None: return None
-        self.n += 1; end = time.monotonic() + timeout
+        end = time.monotonic() + timeout
         try:
+            # never two questions in the pipe: a stuck simulator would let it fill up, and the write below would then block for ever
+            while self.open_since is not None:
+                try: a = self.answers.get_nowait()
+                except queue.Empty:
+                    if time.monotonic() - self.open_since > HUNG_S: self.error = "stuck: no answer"; self.proc.kill()
+                    return None
+                if a is None: return None
+                if a.get("id") == self.n: self.open_since = None
+            self.n += 1; self.open_since = time.monotonic()
             self.proc.stdin.write(json.dumps({"id": self.n, "fights": fights}) + "\n"); self.proc.stdin.flush()
             while True:
                 a = self.answers.get(timeout=max(0.001, end - time.monotonic()))
                 if a is None: return None
-                if a.get("id") == self.n: return a["damage"]          # an older id: the answer to a question already given up on
+                if a.get("id") == self.n: self.open_since = None; return a["damage"]
         except queue.Empty:
             return None
         except (OSError, ValueError) as e:
@@ -112,6 +125,7 @@ class Attack:
     at: tuple[float, float]
     own: list
     tower_hp: list
+    foe_towers: list
     alone: bool = True
     done: bool = False
 
@@ -139,12 +153,13 @@ class DefenceCheck:
         """Once per read, before the decision, on the same units the decision sees (host seconds)."""
         foes = [u for u in units if u.side == 1 and not getattr(u, "held", False)]; names = {u.bab for u in foes}
         fresh = {n for n in names if t - self._last.get(n, -99.0) > GAP_S}
+        around = {u.bab for u in units if u.side == 1} | {n for n, s in self._last.items() if t - s <= COMPANY_S}
         self._last.update({n: t for n in names})
         a = self.attack
         if a is not None:
-            if names - {a.name}: a.alone = False
+            if around - {a.name}: a.alone = False
             if t - a.t0 > FIRST_S: self.attack = None
-        if len(names) != 1 or not fresh: return
+        if len(names | around) != 1 or not fresh: return
         n = next(iter(names)); known = TESTED.get(n) or LOGGED.get(n)
         if known is None: return
         x, row = sum(u.x for u in foes) / len(foes) * 18, 32 - sum(u.y for u in foes) / len(foes) * 32
@@ -156,16 +171,21 @@ class DefenceCheck:
             if u.side == 0 and u.bab in SIM_BODY:
                 r = 32 - u.y * 32; r = (14.4 if r < 16 else 17.6) if 14.9 < r < 17.1 else r          # nobody stands in the river
                 own.append([SIM_BODY[u.bab], round(min(max(u.x * 18, .6), 17.4), 2), round(min(max(r, .6), 31.0), 2)])
-        self.attack = Attack(n, known[0], known[1], t, (min(max(int(x), 1), 16) + .5, 17.5), own, hp)
+        self.attack = Attack(n, known[0], known[1], t, (min(max(int(x), 1), 16) + .5, 17.5), own, hp, [int(bool(v)) for v in alive[3:6]])
 
     def played(self) -> None:
         """A card of ours was accepted: the attack has its first answer."""
         if self.attack is not None: self.attack.done = True
 
+    @property
+    def may_act(self) -> bool:
+        """Could a review now change the play? If not, the caller taps first and reviews after: logging must not slow the model down."""
+        return self.acting and self.attack is not None and self.attack.name in TESTED
+
     # ------------------------------------------------------------------ the check
     def _fight(self, plays: list) -> dict:
         a = self.attack
-        return dict(enemy=a.card, at=list(a.at), enemy_level=a.level, levels=self.levels, tower_level=self.tower_level, tower_hp=a.tower_hp, own=a.own, plays=plays)
+        return dict(enemy=a.card, at=list(a.at), enemy_level=a.level, levels=self.levels, tower_level=self.tower_level, tower_hp=a.tower_hp, foe_towers=a.foe_towers, own=a.own, plays=plays, fall=FALL, strict=True)
 
     def review(self, t: float, d: dict, options: Callable[[], list]) -> tuple[Optional[dict], Optional[dict]]:
         """``d``: the model's play; ``options()``: [{card, x, y, cost}, ..] in its own order, x / row in tiles from the left / our back line, ``d``'s own play not needed.
@@ -178,7 +198,7 @@ class DefenceCheck:
         fight = lambda o, k: self._fight([[SIM_CARD[o["card"]], round(o["x"], 3), round(o["y"], 3), max(0, tick + k)]])
         left = lambda: BUDGET_S - (self.clock() - start)
         first = self.ask([fight(o, 0) for o in opts], left())
-        if first is None or first[0] is None: return None, dict(rec, failed="no answer in time", ms=round((self.clock() - start) * 1000))
+        if first is None or first[0] is None: return None, dict(rec, failed="no answer in time" if first is None else "the model's own play cannot be simulated", ms=round((self.clock() - start) * 1000))
         price = lambda i: ELIXIR * max(0, opts[i]["cost"] - mine["cost"])
         order = sorted((i for i in range(1, len(opts)) if first[i] is not None), key=lambda i: first[i] + price(i))[:FINAL]
         if not order or first[0] - first[order[0]] - price(order[0]) <= GAIN / 2:                          # not close to an overrule: spare the second round

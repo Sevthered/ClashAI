@@ -841,6 +841,11 @@ def run_offline(a) -> int:
     return 0
 
 
+def note_defence(t: float, rec: dict) -> None:
+    if rec.get("would_swap"):
+        print(f"t={t:.0f} defence v {rec['attack']}: {rec['model']} -> {rec['pick']} {'PLAYED' if rec['acted'] else '(logged only)'} {rec['ms']} ms", flush=True)
+
+
 def run_live(a) -> int:
     from .capture import FrameSource, LinkLost, PhoneLink
     from .control import Controller, device_warp, load_device
@@ -1055,18 +1060,24 @@ def run_live(a) -> int:
                     n_held = pol.coast(r, hold=a.coast)
                     n_own = pol.show_own(r)
                     d, drec = pol.decide(r, frac, alive, oe, barrel=bt), None
+                    if defence is not None and pool.error:                # say so once and go on without it
+                        print(f"defence check OFF: {pool.error}", flush=True)
+                        log.write(json.dumps({"event": "defence_off", "error": pool.error, "time": time.time()}) + "\n")
+                        defence = None
+                    review_late = False
                     if defence is not None:
                         defence.watch(now, r.units, frac, alive)
-                        opt, drec = defence.review(now, d, lambda: pol.options(r))
-                        if opt is not None:
-                            d = pol.swap(d, r, opt)
+                        review_late = not (defence.may_act or a.dry_run)  # it can only log: the tap goes first
+                        if not review_late:
+                            opt, drec = defence.review(now, d, lambda: pol.options(r))
+                            if opt is not None:
+                                d = pol.swap(d, r, opt)
                     rec = {"spells": [_spell_json(e) for e in sp], "lead": led, "held": n_held, "own_shown": n_own, "t_host": round(now, 3), "frame": fr.index, "reads": _jsonable(r), "tower_frac": frac,
                            "decision": d, "opp_cycle": opp.cycle.state(),
                            "opp_plays": [[p.t_sec, p.card, p.cost] for p in opp.detector.plays[-3:]]}
                     if drec is not None:
                         rec["defence"] = drec
-                        if drec.get("would_swap"):
-                            print(f"t={r.t_sec:.0f} defence v {drec['attack']}: {drec['model']} -> {drec['pick']} {'PLAYED' if drec['acted'] else '(logged only)'} {drec['ms']} ms", flush=True)
+                        note_defence(r.t_sec, drec)
                     if renamed:
                         rec["renamed"] = renamed                         # [read name, name used]
                     if d["play"] and not a.dry_run and not fg.official():
@@ -1077,6 +1088,11 @@ def run_live(a) -> int:
                         pos = d["hand_pos"]
                         unsure = (rec, d)
                         card_px, cell_px = ctl.play(pos, *d["tap"])
+                        if review_late:
+                            _, drec = defence.review(now, d, lambda: pol.options(r))
+                            if drec is not None:
+                                rec["defence"] = drec
+                                note_defence(r.t_sec, drec)
                         rec.update(card_px=card_px, cell_px=cell_px)
                         ok = False
                         t_end = time.monotonic() + a.confirm_s
@@ -1106,6 +1122,8 @@ def run_live(a) -> int:
                         next_t = time.monotonic() + a.decide_every
                     elif d["play"]:                                      # dry run: as if the tap took
                         pol.confirm()
+                        if defence is not None:
+                            defence.played()
                         if bw is not None and d.get("rule") == "barrel":
                             bw.answered(r.t_sec)
                     log.write(json.dumps(rec) + "\n")

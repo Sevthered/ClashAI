@@ -10,6 +10,9 @@ A fight (all tiles in our own frame: column from the left, row from our back lin
     enemy, at [x, y]        the attacking card (simulator name) and the tile it was played on, at tick 0
     enemy_level, levels     its level; {our card: level} for the 8 cards of our deck
     tower_level, tower_hp   our princesses' level; our [king, left, right] HP now, 0 = fallen
+    foe_towers [1, 1, 0]    (optional) their king / left / right still standing, sides as WE see them: a fallen princess opens her pocket to us
+    fall                    (optional) added to the damage for a princess we lose, five times that for the king
+    strict                  (optional) null when a play is refused or a troop lands elsewhere than asked, instead of playing on without it
     own [[card, x, y], ..]  our bodies already on the board
     plays [[card, x, y, tick], ..]   our plays, landing at that tick
     until                   (optional) stop at this tick; without it the fight runs until the attack is dead, a tower falls or 40 s have passed
@@ -26,6 +29,7 @@ import msgspec
 
 TILE = 18000
 START_TICK, CHUNK, MAX_TICKS = 100, 20, 800          # no card may be played before tick 90; a fight is watched for 40 s at most
+PLACED_BY_GAME = ("Tesla", "Xbow", "Fireball", "Log")     # buildings go to the nearest free corner, there as on the phone; spells land anywhere
 FILL = ("Knight", "Archer", "Giant", "Fireball", "Musketeer", "MiniPekka", "Arrows", "Cannon", "Zap")
 
 
@@ -72,7 +76,8 @@ class Arena:
         spawns = [(0, self.ids[c], int(x * TILE), int(y * TILE), -1) for c, x, y in f.get("own", ())]
         setup = dict(levels=[[f["levels"][c] for c in deck], [f["enemy_level"]] * 8], tower_levels=[f["tower_level"], 11])
         decks = [[self.ids[c] for c in deck], [self.ids[c] for c in foe[:8]]]
-        full = [[hp[s] for s in self.k_of_slot], [10 ** 5] * 3]
+        up = f.get("foe_towers", (1, 1, 1)); foe_hp = [10 ** 5 if up[0] else 1, 10 ** 5 * bool(up[2]), 10 ** 5 * bool(up[1])]      # slots are named from each owner's side
+        full = [[hp[s] for s in self.k_of_slot], [foe_hp[s] for s in self.engine.slot_of_k[1]]]
         good = []
         for s in spawns:                                               # a misread body the engine refuses (on water, in a tower) is left out
             try:
@@ -86,14 +91,17 @@ class Arena:
         before, now = list(self.state().players[0].tower_hp), 0
         for card, px, py, tick in f["plays"]:
             tick = max(now, int(tick)); b.step([], tick - now); now = tick
-            b.step([(0, first.index(card), int(px * TILE), int(py * TILE))], 0)          # refused (elixir, a tower's ground): it is simply not played
+            r = b.step([(0, first.index(card), int(px * TILE), int(py * TILE))], 0)[0]          # refused (elixir, a tower's ground): it is simply not played
+            if f.get("strict") and (r[1] != 0 or card not in PLACED_BY_GAME and max(abs(r[3] / TILE - px), abs(r[4] / TILE - py)) > 0.6):
+                raise ValueError(f"{card} does not land at {px}, {py}")
         after = before
         steps = MAX_TICKS // CHUNK if f.get("until") is None else max(0, int(f["until"]) - now) // CHUNK
         for _ in range(steps):
             b.step([], CHUNK); s = self.state(); after = s.players[0].tower_hp
             if any(p > 0 >= q for p, q in zip(before, after)): break                      # a standing tower fell
             if not s.spells and not s.projectiles and not any(e.team == 1 and e.slot < 0 for e in s.entities): break
-        return sum(before) - sum(max(q, 0) for q in after)
+        lost = sum(before) - sum(max(q, 0) for q in after)
+        return lost + int(f.get("fall", 0)) * sum((5 if s == 0 else 1) for s, (p, q) in enumerate(zip(before, after)) if p > 0 >= q)
 
 
 _ARENA = None
@@ -104,8 +112,8 @@ def _fight(f: dict):
     if _ARENA is None: _ARENA = Arena()
     try:
         return _ARENA.fight(f)
-    except (ValueError, KeyError):
-        return None
+    except Exception as e:                                             # one fight must never end the process
+        print(f"fight failed: {type(e).__name__} {e}", file=sys.stderr); return None
 
 
 def _warm(_):
