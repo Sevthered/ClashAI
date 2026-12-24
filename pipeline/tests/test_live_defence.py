@@ -288,16 +288,45 @@ def test_the_coin():
         opt, rec = seen(board(BL, mode="coin", toss=lambda: v), CROWD).review(10.0, KNIGHT, lambda: OPTS)
         assert (opt is not None) == acts == rec["acted"] == rec["coin"] and rec["would_swap"]
     _, rec = seen(board(dict(BL, knight=(0, 0)), mode="coin"), CROWD).review(10.0, KNIGHT, lambda: OPTS); assert "coin" not in rec          # no swap, no toss
+    _, rec = seen(check(LOSS, mode="coin"), [U("prince", 1, 3.5, 17.6)]).review(10.0, KNIGHT, lambda: OPTS); assert rec["would_swap"] and "coin" not in rec      # could not act: no toss
 
 
 def test_every_body_the_reader_can_say_is_known_to_the_simulator(sim):
     from pipeline.live.perception import detector_units
-    assert set(detector_units()) - set(D.FOE_BODY) <= {"bomb", "elixir_collector", "giant_snowball", "goblin_drill", "goblinstein", "goblinstein_doctor", "boss_bandit", "archer_queen", "suspicious_bush"}
-    base = sim(enemy=None, at=None, foes=[], until=20)
-    assert base == 0
-    for body in sorted(set(D.FOE_BODY.values())):
-        v = sim(enemy=None, at=None, enemy_level=10, foes=[[body, 3.5, 12.0, .7]], until=400, both=True)
-        assert v is not None and len(v) == 2, body
+    assert set(detector_units()) - set(D.FOE_BODY) == D.NO_BODY - (D.NO_BODY - set(detector_units()))
+    n = lambda *bodies: sim(enemy=None, at=None, enemy_level=10, foes=[[b, 3.5, 12.0, .7] for b in bodies], until=20, placed=True)
+    assert n("Nope") == 0 and n("Knight", "Nope", "Witch") == 2
+    assert not [b for b in sorted(set(D.FOE_BODY.values())) if n(b) != 1]
+
+
+def test_every_play_is_judged_over_the_same_time(sim):
+    """Review 2026-12-25: a board fight stopped at the first fallen tower, or when the last enemy died, so losing a tower early or leaving an enemy alive looked cheap."""
+    pekkas = [["Pekka", 14.0, 11.0, 1], ["Pekka", 15.0, 11.0, 1]]; f = dict(enemy=None, at=None, enemy_level=10, until=200, both=True, tower_hp=[4824, 60, 2534], fall=500)
+    assert sim(**f, foes=pekkas + [["Goblin_Stab", 3.5, 9.0, 1]])[0] >= sim(**f, foes=pekkas)[0] > 1000
+    ours = dict(f, own=[["Knight", 3.5, 24.0]]); assert sim(**ours, foes=[["Skeleton", 14.0, 9.0, 1]])[1] == sim(**ours, foes=[["Skeleton", 14.0, 9.0, 1], ["Golem", 9.0, 30.0, 1]])[1] > 0
+
+
+def test_an_enemy_without_a_body_means_no_verdict():
+    opt, rec = seen(board(BL), CROWD + [U("new_card", 1, 4, 12)]).review(10.0, KNIGHT, lambda: OPTS); assert opt is None and rec["would_swap"] and rec["unknown"] == ["new_card"]
+    assert seen(board(BL), CROWD + [U("bomb", 1, 4, 12)]).review(10.0, KNIGHT, lambda: OPTS)[0] is not None
+
+
+def test_a_swap_keeps_a_guard_answered_only_if_it_still_is():
+    from pipeline.live.agent import LivePolicy
+    from pipeline.live import guards as G
+    pol = LivePolicy.__new__(LivePolicy); hits = []; reads = N(hand=["knight", "tesla", "archers", "skeletons"])
+    def run(opt, **still):
+        hits.clear(); fs = []
+        for k, v in still.items():
+            def f(k=k): hits.append(k)
+            f.still = v; fs.append(f)
+        pol._pending = fs + [lambda: hits.append("old slot")]; pol._slot_played = lambda pos, c: hits.append((pos, c))
+        pol.swap(dict(play=True, card="knight", x=.2, y=.6), reads, dict(dict(slot=1, cell=1, x=3.5, y=9.0), **opt))
+        for f in pol._pending: f()
+        return hits
+    air = lambda c, x, y: c in ("tesla", "archers")
+    assert run(dict(card="skeletons"), wincon=air) == [(3, "skeletons")] and run(dict(card="archers"), wincon=air) == ["wincon", (2, "archers")]
+    seen_at = []; run(dict(card="tesla"), siege=lambda c, x, y: seen_at.append((c, x, y))); assert seen_at == [("tesla", 3.5, 23.0)]          # tiles from the left / from the TOP, as the guards count
 
 
 def test_a_real_crowd_and_what_stops_it(sim):

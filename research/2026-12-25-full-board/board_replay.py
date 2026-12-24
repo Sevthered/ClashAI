@@ -61,5 +61,5 @@ for i in sorted({i for i, _ in V}):                              # (a generator 
     if None not in a + b: S.append((st.mean(v[0] for v in a) - st.mean(v[0] for v in b), st.mean(v[1] for v in a) - st.mean(v[1] for v in b)))
 W = [o for o in out if o["pick"] and o["rec"]["attack"] == "board"]; save = [s[0] for s in S]
 print(f"board swaps {len(W) / nm:.2f} a match, same card moved {sum(o['d'][0] == o['d'][1] for o in W) / len(W):.0%} | saves {st.mean(save):.0f} each in unseen worlds, better {sum(s > 100 for s in save)}, worse {sum(s < -100 for s in save)} of {len(save)} | we deal {-st.mean(s[1] for s in S):+.0f}"
-      f" | elixir {st.mean(D.COST[o['d'][0]] for o in W):.1f} -> {st.mean(D.COST[o['d'][1]] for o in W):.1f} | a match {sum(save) / nm:.0f} simulated, ~{sum(save) / nm * .33:.0f} live | lone swaps {sum(bool(o['pick']) and o['rec']['attack'] != 'board' for o in out)}")
+      f" | elixir {st.mean(D.COST[o['d'][0]] for o in W):.1f} -> {st.mean(D.COST[o['d'][1]] for o in W):.1f} | a match {sum(save) / nm:.0f} simulated, ~{sum(save) / nm * .25:.0f} live | lone swaps {sum(bool(o['pick']) and o['rec']['attack'] != 'board' for o in out)}")
 print("   ", collections.Counter(o["d"] for o in W).most_common(10))

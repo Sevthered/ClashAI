@@ -13,7 +13,9 @@ A fight (all tiles in our own frame: column from the left, row from our back lin
     tower_level, tower_hp   our princesses' level; our [king, left, right] HP now, 0 = fallen
     foe_towers [1, 1, 0]    (optional) their king / left / right still standing, sides as WE see them: a fallen princess opens her pocket to us
     fall                    (optional) added to the damage for a princess we lose, five times that for the king
-    both                    (optional) answer [what our towers lose (with ``fall``), what theirs lose]
+    both                    (optional) answer [what our towers lose (with ``fall``), what theirs lose]; the fight then runs to ``until`` whatever happens
+                            (only our king's fall ends it), so that every play is judged over the same time
+    placed                  (optional) answer how many foes the engine took, without a fight (tests)
     strict                  (optional) null when a play is refused or a troop lands elsewhere than asked, instead of playing on without it
     own [[card, x, y], ..]  our bodies already on the board
     plays [[card, x, y, tick], ..]   our plays, landing at that tick
@@ -111,6 +113,7 @@ class Arena:
                 except ValueError:
                     pass
             setup["unit_spawns"] = stand
+        if f.get("placed"): return len(setup.get("unit_spawns", ()))
         b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good, **setup)
         if f["enemy"] is not None:
             x, y = f["at"]
@@ -126,6 +129,9 @@ class Arena:
         steps = MAX_TICKS // CHUNK if f.get("until") is None else max(0, int(f["until"]) - now) // CHUNK
         for _ in range(steps):
             b.step([], CHUNK); s = self.state(); after = s.players[0].tower_hp
+            if f.get("both"):
+                if after[0] <= 0: break
+                continue
             if any(p > 0 >= q for p, q in zip(before, after)): break                      # a standing tower fell
             if not s.spells and not s.projectiles and not any(e.team == 1 and e.slot < 0 for e in s.entities): break
         lost = sum(before) - sum(max(q, 0) for q in after)

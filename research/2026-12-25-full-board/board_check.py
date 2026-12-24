@@ -2,7 +2,9 @@
 
     1. .venv/bin/python board_check.py candidates CKPT TAU TAG     2. ROYALE_RUNTIME=unpinned-linux SIMPYTHON board_check.py run TAG     3. .venv/bin/python board_check.py report TAG
 
+Needs both=True fights, which run the whole horizon (2026-12-25 review: they once stopped at the first fallen tower or the last enemy).
 Chooser: the board as read, every body at SEE_HP of its HP. Judge: 8 worlds it did not see (each body's HP share 0.3-1, moved up to a tile, one in ten missing, landing +-0.25 s, enemy level +-1).
+HELD=1 also puts down enemies carried through a lost read; JUDGES=n worlds instead of 8.
 Horizon H seconds. Damage is the simulator's, so it is also given discounted by EFFECT = 0.32, the share of a simulated reply effect that showed up live (board_v_live.py reply 9)."""
 import collections
 import json
@@ -70,7 +72,7 @@ def run(tag):
     import multiprocessing as mp
     D = json.load(open(f"data/board_cands_{tag}.json"))["moments"]
     with mp.Pool(8) as p: v = p.map(job, [(o, i) for i, o in enumerate(D)], chunksize=2)
-    json.dump(v, open(f"data/board_out_{tag}.json", "w")); print(len(v), "moments,", sum(len(a) * 11 for a in v), "fights")
+    json.dump(v, open(f"data/board_out_{tag}.json", "w")); print(len(v), "moments,", sum(len(a) * (3 + JUDGES) for a in v), "fights")
 
 
 def report(tag):

@@ -556,7 +556,9 @@ class LivePolicy:
             card_w = next(k for k, sl in self.slot_of_bab.items() if sl == d["slot"])
             wx, wy, wr = G.wincon_spot(card_w, wth)
             d = dict(d, cell=self._cell_near(enc, d["slot"], wx, wy, wr))
-            self._pending.append(lambda w=self.wincon, t=t_now, th=wth: w.answered(t, th))
+            def wincon_answered(w=self.wincon, t=t_now, th=wth): w.answered(t, th)
+            wincon_answered.still = lambda c, x, y, air=wth.air: c in (("tesla", "archers") if air else ("tesla", "knight", "skeletons", "archers", "x_bow"))
+            self._pending.append(wincon_answered)
         else:
             reserve = max(self.reserve, G.SIEGE_RESERVE if (self.siege_reserve and self.siege.seen_siege) else 0.0)
             if threat is None and reserve > 0:
@@ -609,7 +611,9 @@ class LivePolicy:
             if threat is not None and answer[d["slot"]] and (      # + 1 tile: snap_tap moves a tap up to ~0.7 tile
                     card0 == "fireball" or np.hypot(x * 18 - threat[0], y * 32 - (G.MY_HALF_Y + 0.5)) <= G.ANSWER_R + 1):
                 # an answer card in the siege lane (review 2026-12-21: a Knight played anywhere used up a forced answer)
-                self._pending.append(lambda sg=self.siege, t=t_now: sg.answered(t))
+                def siege_answered(sg=self.siege, t=t_now): sg.answered(t)
+                siege_answered.still = lambda c, x, y, th=threat: c in G.ANSWER_CARDS and (c == "fireball" or np.hypot(x - th[0], y - (G.MY_HALF_Y + 0.5)) <= G.ANSWER_R + 1)
+                self._pending.append(siege_answered)
             card = next(k for k, s in self.slot_of_bab.items() if s == d["slot"])
             tx, ty = tap_point(card, x, y)
             d.update(x=round(x, 4), y=round(y, 4), tap=[round(tx, 4), round(ty, 4)], card=card, hand_pos=reads.hand.index(card))
@@ -647,10 +651,12 @@ class LivePolicy:
         return out
 
     def swap(self, d: dict, reads, opt: dict) -> dict:
-        """``d`` (a play ``decide`` returned) with ``opt`` of ``options()`` in its place. The guards' bookkeeping of ``d`` stays: its threat is answered, by another card."""
+        """``d`` (a play ``decide`` returned) with ``opt`` of ``options()`` in its place. A guard's "answered" stays only when the new card at its
+        new place still answers that threat (``still``): otherwise the guard must be free to ask again."""
         x, y, pos = opt["x"] / 18, 1 - opt["y"] / 32, reads.hand.index(opt["card"])
         tx, ty = tap_point(opt["card"], x, y)
-        self._pending = self._pending[:-1] + [lambda: self._slot_played(pos, opt["card"])]          # the last one is always the played slot
+        keep = [f for f in self._pending[:-1] if getattr(f, "still", lambda *a: True)(opt["card"], opt["x"], 32 - opt["y"])]
+        self._pending = keep + [lambda: self._slot_played(pos, opt["card"])]          # the last one is always the played slot
         out = {k: v for k, v in d.items() if k not in ("hog_tesla", "log_aim_from", "log_guard_blocked_cell")}
         out.update(slot=opt["slot"], cell=opt["cell"], card=opt["card"], hand_pos=pos, x=round(x, 4), y=round(y, 4), tap=[round(tx, 4), round(ty, 4)], swapped_from=[d["card"], d["x"], d["y"]])
         return out
@@ -1156,9 +1162,9 @@ def run_live(a) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--defence-check", choices=("off", "shadow", "on", "alternate", "coin"), default="off",
-                    help="simulate the model's own alternatives before its first answer to a lone attack (pipeline.live.defence): shadow = log only, "
+                    help="before a play is tapped while an enemy is on our side, simulate the model's own alternatives (pipeline.live.defence): shadow = log only, "
                          "on = swap when clearly better, alternate = on in odd matches, shadow in even ones, coin = each swap on the toss of a coin")
-    ap.add_argument("--defence-scope", choices=("lone", "board"), default="board", help="board: every play while an enemy is on our side, not only the first answer to a lone attack")
+    ap.add_argument("--defence-scope", choices=("lone", "board"), default="board", help="board (default): every play while an enemy is on our side; lone: only the first answer to a lone Hog Rider, Princess, Battle Ram or Royal Hogs")
     ap.add_argument("--defence-workers", type=int, default=4)
     ap.add_argument("--ckpt", type=Path, default=Path("models/gen_sweep_d256x4_s0.pt"),
                     help="live policy: the d256x4 generalist (owner, 2026-12-22). The X-Bow fine-tune "

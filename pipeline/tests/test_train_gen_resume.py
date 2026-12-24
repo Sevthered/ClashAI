@@ -59,3 +59,29 @@ def test_refuses_the_state_of_another_run(tmp_path):
         _run(data, tmp_path / "o", "--state-every", "2", kill_at=4)
     with pytest.raises(ValueError, match="other arguments"):
         _run(data, tmp_path / "o", "--state-every", "2", "--no-mirror")
+
+
+def test_batches_built_ahead_change_nothing(tmp_path):
+    """--state-every aside, a run with the batch thread equals one that builds each batch when it is needed; errors come through and the thread ends."""
+    import threading
+    data = _write(tmp_path); _run(data, tmp_path / "a", "--live-inputs")
+    with mock.patch.object(TG, "prefetch", lambda make, items, depth=3: (make(i) for i in items)):
+        _run(data, tmp_path / "b", "--live-inputs")
+    a, b = (torch.load(tmp_path / d / "gen_s0.pt", weights_only=False) for d in "ab")
+    assert all(torch.equal(a["model"][k], b["model"][k]) for k in a["model"]) and _hist(tmp_path / "a") == _hist(tmp_path / "b")
+    n = threading.active_count(); assert list(TG.prefetch(lambda x: x * 2, range(50))) == [2 * x for x in range(50)]
+    with pytest.raises(ZeroDivisionError): list(TG.prefetch(lambda x: 1 / x, [1, 0]))
+    g = TG.prefetch(lambda x: x, range(10 ** 6)); next(g); g.close(); assert threading.active_count() == n
+
+
+def test_trimmed_batches_give_the_same_losses_and_a_run_may_switch(tmp_path):
+    import numpy as np
+    from pipeline.eval_gen import GenRows, load_model
+    from pipeline.dataset import load as load_ds
+    data = _write(tmp_path); _run(data, tmp_path / "a"); cpu = torch.device("cpu"); m, _ = load_model(tmp_path / "a" / "gen_s0.pt", cpu); m.eval()
+    arrs, _ = load_ds(data); rows = GenRows(arrs, np.where(arrs["split"] == 0)[0], cpu); b = rows.batch(np.where(arrs["split"] == 0)[0][:32]); t = TG.trim_units(b)
+    most = int(b["mask"].sum(1).max()); assert most + TG.U_SPARE <= t["mask"].shape[1] < b["mask"].shape[1] and t["tok"].shape[1] == t["mask"].shape[1] and int(t["mask"].sum()) == int(b["mask"].sum())
+    with torch.no_grad(): x, y = TG.losses(m, b, mirror=False, grid="lattice")[1], TG.losses(m, t, mirror=False, grid="lattice")[1]
+    assert x.keys() == y.keys() and all(abs(x[k] - y[k]) < 1e-5 for k in x)
+    with pytest.raises(Killed): _run(data, tmp_path / "s", "--state-every", "2", "--live-inputs", kill_at=7)          # started without, continued with it
+    _run(data, tmp_path / "s", "--state-every", "2", "--live-inputs", "--trim-units"); assert len(_hist(tmp_path / "s")) == 3

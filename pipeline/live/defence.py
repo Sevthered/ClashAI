@@ -4,12 +4,12 @@ The model proposes (its best affordable cards, a few of its best cells for each)
 loses at least ``GAIN`` less tower damage. No answer in time, a dead simulator, a second enemy on the board, a second card in the same attack: the model's play stands.
 
 Why and how well (research/2026-12-24-review/README.md): offline it cut the damage of a lone attack by about half. The simulator's verdict matches live damage for the four
-``TESTED`` attackers (rank correlation 0.6); for others it is right on average but weak case by case (0.2), so those are only logged (``acts`` false).
+``TESTED`` attackers (rank correlation 0.6); for others it is right on average but weak case by case (0.2), so there the lone look only logs.
 
 Two looks at a play. ``lone``: the first answer to a lone attack, played out from the moment the enemy card went down. ``board`` (scope ``board``): any other play while an enemy
-is on our side: every body the reader sees is put down and the next ``H_S`` seconds are played (research/2026-12-25-full-board/README.md: 1,484 real plays; when the
-simulator calls our play a poor choice we really lose more, 0.33 live HP a simulated one [0.13, 0.57] with two or more enemy cards on the board). It overstates damage about
-threefold, so there everything is priced in ITS HP: 300 is worth about 100. An X-Bow of the model is never overruled there: ten seconds cannot value a siege.
+is on our side: every body the reader sees is put down and the next ``H_S`` seconds are played (research/2026-12-25-full-board/README.md: 1,533 real plays; when the
+simulator calls our play a poor choice we really lose more, 0.25 live HP a simulated one [0.08, 0.45] with two or more enemy cards on the board). It overstates damage about
+fourfold, so there everything is priced in ITS HP: 300 is worth about 75. An X-Bow of the model is never overruled there: ten seconds cannot value a siege.
 
 Modes: ``off``; ``shadow`` = compute and log, never act; ``on``; ``alternate`` = on in odd matches, shadow in even ones (same opponents' pool, so damage can be compared); ``coin`` = every swap is played or only logged on the toss of a coin: the damage after played and
 unplayed swaps then differs by the swap alone."""
@@ -52,7 +52,7 @@ FOE_BODY = dict(archer="Archer", balloon="Balloon", bandit="Assassin", barbarian
             mighty_miner="MightyMiner", miner="Miner", minion="Minions", minipekka="MiniPekka", monk="Monk", mortar="Mortar", mother_witch="WitchMother", musketeer="Musketeer", night_witch="DarkWitch", pekka="Pekka", phoenix_egg="PhoenixEgg", phoenix_large="Phoenix",
             phoenix_small="PhoenixNoRespawn", prince="Prince", princess="Princess", ram_rider="Ram", rascal_boy="RascalBoy", rascal_girl="RascalGirl", royal_ghost="Ghost", royal_giant="RoyalGiant", royal_guardian="ChampionGuard", royal_hog="RoyalHog", royal_recruit="Recruit",
             skeleton="Skeleton", skeleton_dragon="SkeletonDragon", skeleton_king="SkeletonKing", sparky="ZapMachine", spear_goblin="SpearGoblin", tesla="Tesla", tombstone="Tombstone", valkyrie="Valkyrie", wall_breaker="Wallbreaker", witch="Witch", wizard="Wizard", x_bow="Xbow",
-            zappy="MiniZapMachine", berserker="Berserker", goblin_demolisher="GoblinDemolisher", goblin_giant="GoblinGiant", goblin_machine="GoblinMachine", rune_giant="GiantBuffer", skeleton_barrel="SkeletonBalloon", spirit_empress="MergeMaiden_Normal", spirit_empress_mounted="MergeMaiden_Mounted")
+            zappy="MiniZapMachine", archer_queen="ArcherQueen", boss_bandit="BossBandit", goblinstein="goblinstein", goblinstein_doctor="goblinstein_doctor", suspicious_bush="SuspiciousBush", goblin_drill="GoblinDrill", berserker="Berserker", goblin_demolisher="GoblinDemolisher", goblin_giant="GoblinGiant", goblin_machine="GoblinMachine", rune_giant="GiantBuffer", skeleton_barrel="SkeletonBalloon", spirit_empress="MergeMaiden_Normal", spirit_empress_mounted="MergeMaiden_Mounted")
 GAP_S, ROWS, FIRST_S = 6.0, (16.4, 18.7), 2.1        # a fresh sight at the river's edge (rows from our back line); the first answer within this long of it
 LAG_S = 1.8                                          # decision -> landing, counted from the enemy's first sight (lag_check.py, sim_v_live.py)
 GAIN, JITTER = 300.0, 5                              # damage that must be saved to overrule; ticks early / late
@@ -63,6 +63,7 @@ TOP_CARDS, TOP_CELLS, APART, FINAL = 4, 4, 1.5, 4
 H_S, FOE_HP, FOE_LEVEL = 10.0, 0.7, 10               # seconds played; the HP share every enemy body gets (HP is not read: 0.35 to 1 rank alike); their usual level
 DELAY_S = 1.6                                        # decision -> landing from the frame decided on; the enemies are already drawn ``lead_s`` ahead
 BOARD_GAIN, BOARD_ELIXIR, BOARD_FALL, DEALT = 300.0, 300.0, 500, 0.5        # simulated HP: to overrule, for an extra elixir, for a fallen princess; worth of damage WE deal
+NO_BODY = frozenset({"bomb", "giant_snowball", "elixir_collector"})          # read as units, but nothing that attacks: left out without a word
 MIN_SCORE, OUR_SIDE = 0.4, 18.7                      # a detection counts from here; an attack is on when a body is on our side of this row
 BUDGET_S = 0.45                                      # the model's own play waits this long for an answer, never longer
 
@@ -252,12 +253,14 @@ class DefenceCheck:
         if self._read is None or d["card"] == "x_bow": return None, None
         units, frac, alive = self._read; foes = self._foes(units)
         if not foes: return None, None
+        # an enemy the simulator has no body for: its verdict would ignore that enemy, so it is only logged
+        strange = sorted({u.bab for u in units if u.side == 1 and u.bab not in FOE_BODY and u.bab not in NO_BODY and getattr(u, "score", 1.0) >= MIN_SCORE})
         start = self.clock(); tick = round((DELAY_S - self.lead_s) * 20); opts = self._with_mine(d, options())
         board = dict(enemy=None, at=None, enemy_level=FOE_LEVEL, levels=self.levels, tower_level=self.tower_level, tower_hp=self._towers(frac, alive), foe_towers=[int(bool(v)) for v in alive[3:6]],
                      own=self._own(units), foes=foes, until=round(H_S * 20), both=True, fall=BOARD_FALL, strict=True)
-        rec = dict(attack="board", foes=[f[:3] for f in foes], own=board["own"], tower_hp=board["tower_hp"], tested=True, n=len(opts))
+        rec = dict(attack="board", foes=[f[:3] for f in foes], own=board["own"], tower_hp=board["tower_hp"], tested=not strange, n=len(opts), **({"unknown": strange} if strange else {}))
         fight = lambda o, k: dict(board, plays=[[SIM_CARD[o["card"]], round(o["x"], 3), round(o["y"], 3), max(0, tick + k)]])
-        return self._choose(rec, start, opts, fight, lambda v: v[0] - DEALT * v[1], BOARD_GAIN, BOARD_ELIXIR, True)
+        return self._choose(rec, start, opts, fight, lambda v: v[0] - DEALT * v[1], BOARD_GAIN, BOARD_ELIXIR, not strange)
 
     @staticmethod
     def _with_mine(d: dict, options: list) -> list:
@@ -282,7 +285,7 @@ class DefenceCheck:
         score = {i: (first[i] + more[2 * k] + more[2 * k + 1]) / 3 for k, i in enumerate(finals)}
         pick = min(order, key=lambda i: (score[i] + price(i), i))
         swap = score[0] - score[pick] - price(pick) > gain
-        coin = self.toss() < 0.5 if self.mode == "coin" and swap else None
+        coin = self.toss() < 0.5 if self.mode == "coin" and swap and may and self.acting else None
         rec.update(model=[mine["card"], round(mine["x"], 1), round(mine["y"], 1), round(score[0])], pick=[opts[pick]["card"], round(opts[pick]["x"], 1), round(opts[pick]["y"], 1), round(score[pick])],
                    would_swap=swap, acted=bool(swap and self.acting and may and coin is not False), **({} if coin is None else {"coin": coin}), ms=round((self.clock() - start) * 1000))
         return (opts[pick] if rec["acted"] else None), rec

@@ -458,6 +458,48 @@ def finetune_init(st0: dict, a, vocab_list: list, meta: dict | None = None) -> d
     return st0["model"]
 
 
+U_KEYS, U_SPARE = ("tok", "mask", "unit_form", "cue"), 8
+
+
+def trim_units(b: dict) -> dict:
+    """The batch without the unit places that are padding in EVERY row (rows are padded to 64; they hold 4.6 units on average, the fullest of 512 about 23). Padding is masked,
+    so the model's outputs are the same (test_train_gen_resume.py); at least U_SPARE free places stay for the units ``live_aug`` adds. Multiples of 8."""
+    full = b["mask"].shape[1]
+    u = min(full, (int(b["mask"].sum(1).max()) + U_SPARE + 7) // 8 * 8)
+    return b if u == full else {k: (v[:, :u] if k in U_KEYS and v is not None else v) for k, v in b.items()}
+
+
+def prefetch(make, items, depth: int = 3):
+    """``make(item)`` for every item, in order, built by one thread ahead of the training step (2026-12-25: the GPU stood idle 15-25% of the time while
+    the next batch was gathered). ``make`` must draw no random numbers: then the run is the same as without it. An error in ``make`` is raised here."""
+    import queue
+    import threading
+    q, stop = queue.Queue(depth), threading.Event()
+
+    def put(x) -> bool:
+        while not stop.is_set():
+            try: q.put(x, timeout=0.1); return True
+            except queue.Full: pass
+        return False
+
+    def work() -> None:
+        try:
+            for it in items:
+                if not put((make(it), None)): return
+            put((None, StopIteration()))
+        except BaseException as e:          # noqa: BLE001 -- handed to the training loop
+            put((None, e))
+    t = threading.Thread(target=work, daemon=True); t.start()
+    try:
+        while True:
+            b, e = q.get()
+            if isinstance(e, StopIteration): return
+            if e is not None: raise e
+            yield b
+    finally:
+        stop.set(); t.join(5)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--feature-version", type=int, choices=(1, 2, 3, 4, 5, 6), default=None)
@@ -533,6 +575,8 @@ def main(argv=None) -> int:
     ap.add_argument("--state-every", type=int, default=0,
                     help="generalist trainer: write the full training state (state_gen_<tag>.pt in --out-dir) every N steps "
                          "and after every epoch; the same command started again continues from it (0 = off)")
+    ap.add_argument("--trim-units", action="store_true", help="generalist trainer: leave out unit places that are padding in the whole batch (much faster; "
+                         "dropout and --live-inputs then draw other random numbers)")
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-rows", type=int, default=100000)
@@ -666,11 +710,12 @@ def main(argv=None) -> int:
                     **({"finetuned_from": str(a.finetune_from)} if a.finetune_from is not None else {})}, ckpt)
 
     state_path = a.out_dir / f"state_gen_{tag}.pt"
-    run_args = {k: v for k, v in _args.items() if k != "state_every"}
+    speed = ("state_every", "trim_units")              # how it runs, not what it learns from: a run may be continued with these changed
+    run_args = {k: v for k, v in _args.items() if k not in speed}
     start_ep, resume = 0, None
     if a.state_every and state_path.exists():
         resume = torch.load(state_path, map_location="cpu", weights_only=False)
-        if resume["args"] != run_args or resume["steps"] != steps:
+        if {k: v for k, v in resume["args"].items() if k not in speed} != run_args or resume["steps"] != steps:
             raise ValueError(f"{state_path} belongs to a run with other arguments or data: move it away or use another --tag")
 
     def save_state(epoch: int, nb: int, perm_state: dict, tot: float, parts_acc: dict) -> None:
@@ -730,8 +775,7 @@ def main(argv=None) -> int:
         amp = a.amp == "bf16" and dev.type == "cuda"
         if amp:                                          # TF32 for the fp32 parts the autocast leaves (optimizer etc.)
             torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
-        for s in range(nb0 * a.bs, len(perm) - a.bs + 1, a.bs):
-            b = rows.batch(perm[s:s + a.bs])
+        for b in prefetch((lambda ids: trim_units(rows.batch(ids))) if a.trim_units else rows.batch, (perm[s:s + a.bs] for s in range(nb0 * a.bs, len(perm) - a.bs + 1, a.bs))):
             if live_gen is not None:
                 b = live_batch(b, live_gen)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
