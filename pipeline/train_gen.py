@@ -458,14 +458,16 @@ def finetune_init(st0: dict, a, vocab_list: list, meta: dict | None = None) -> d
     return st0["model"]
 
 
-U_KEYS, U_SPARE = ("tok", "mask", "unit_form", "cue"), 8
+U_KEYS, U_SPARE, U_SIZES = ("tok", "mask", "unit_form", "cue"), 4, (32, 64)
+GPU_SHARE = 0.88              # of the card's memory: at the cap PyTorch gives spare blocks back and tries again; past the card Windows moves them to system memory
 
 
 def trim_units(b: dict) -> dict:
     """The batch without the unit places that are padding in EVERY row (rows are padded to 64; they hold 4.6 units on average, the fullest of 512 about 23). Padding is masked,
-    so the model's outputs are the same (test_train_gen_resume.py); at least U_SPARE free places stay for the units ``live_aug`` adds. Multiples of 8."""
-    full = b["mask"].shape[1]
-    u = min(full, (int(b["mask"].sum(1).max()) + U_SPARE + 7) // 8 * 8)
+    so the model's outputs are the same (test_train_gen_resume.py); at least U_SPARE free places stay for the units ``live_aug`` adds. Only the sizes U_SIZES: every size
+    keeps its own blocks on the card (2026-12-25: with multiples of 8 the trainer grew to 17 GB and ran slower than without trimming)."""
+    full = b["mask"].shape[1]; need = int(b["mask"].sum(1).max()) + U_SPARE
+    u = min(full, next((s for s in U_SIZES if s >= need), full))
     return b if u == full else {k: (v[:, :u] if k in U_KEYS and v is not None else v) for k, v in b.items()}
 
 
@@ -641,6 +643,8 @@ def main(argv=None) -> int:
     a.out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     dev = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device)
+    if dev.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(GPU_SHARE)
     rng = np.random.default_rng(a.seed)
     tr_idx = np.where(arrs["split"] == 0)[0]
     if a.limit_rows and a.limit_rows < len(tr_idx):
