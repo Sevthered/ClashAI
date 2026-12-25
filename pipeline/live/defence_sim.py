@@ -98,23 +98,20 @@ class Arena:
         decks = [[self.ids[c] for c in deck], [self.ids[c] for c in foe[:8]]]
         up = f.get("foe_towers", (1, 1, 1)); foe_hp = [10 ** 5 if up[0] else 1, 10 ** 5 * bool(up[2]), 10 ** 5 * bool(up[1])]      # slots are named from each owner's side
         full = [[hp[s] for s in self.k_of_slot], [foe_hp[s] for s in self.engine.slot_of_k[1]]]
-        good = []
-        for s in spawns:                                               # a misread body the engine refuses (on water, in a tower) is left out
-            try:
-                b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good + [s], **setup); good.append(s)
-            except ValueError:
-                pass
         foes = [q for q in (self.body(n, x, y, share, f["enemy_level"]) for n, x, y, share in f.get("foes", ())) if q is not None]
-        if foes:
-            stand = []
-            for s in foes:                                             # as for our own: what the engine refuses is left out
-                try:
-                    b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good, unit_spawns=stand + [s], **setup); stand.append(s)
-                except ValueError:
-                    pass
-            setup["unit_spawns"] = stand
-        if f.get("placed"): return len(setup.get("unit_spawns", ()))
-        b.reset(0, decks, 0, START_TICK, [10000, 10000], full, good, **setup)
+        put = lambda own, them: b.reset(0, decks, 0, START_TICK, [10000, 10000], full, own, **({"unit_spawns": them} if them else {}), **setup)
+        try:
+            put(spawns, foes); good, stand = spawns, foes
+        except ValueError:                                             # rare: a misread body the engine refuses (on water, in a tower). Find it one by one and leave it out
+            good, stand = [], []
+            for s in spawns:
+                try: put(good + [s], []); good.append(s)
+                except ValueError: pass
+            for s in foes:
+                try: put(good, stand + [s]); stand.append(s)
+                except ValueError: pass
+            put(good, stand)
+        if f.get("placed"): return len(stand)
         if f["enemy"] is not None:
             x, y = f["at"]
             if b.step([(1, 0, int(x * TILE), int(y * TILE))], 0)[0][1] != 0:
