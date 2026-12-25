@@ -39,3 +39,16 @@ Together ~440 HP a match = ~10% of our tower damage (3-17% over the discount's i
 1. Unit HP (40% of units are damaged; HP bars are on screen). 2. What the reader misses or misnames. 3. The enemy's next card. 4. Champions have no level 10: left out (few).
 Cost: ~270 board fights a second per worker, so 17 choices x 3 timings = ~50 ms with 4 workers.
 '''
+
+# Built (2026-12-25, `--defence-check off|shadow|on|alternate|coin`, `--defence-scope board|lone`, default off)
+
+Every play of the model while an enemy is on our side is compared with its own other choices on the board as read, 10 s, enemies at 70% HP, ones lost for a read included. Swapped when that saves
+more than 300 simulated HP, 300 more an extra elixir; half of the damage we deal counts; an X-Bow of the model is never overruled; an enemy without a simulator body = only logged.
+
+- Fresh-context review: 8 findings, all fixed. The two that mattered: a fight stopped at the first fallen tower or the last dead enemy, so choices were judged over different times.
+- **Re-validated after that fix** (`regret_v_live.py held 10`): two or more enemy cards 0.25 live HP per HP of regret [0.08, 0.45] at the same threat (n 964); poor v good choice: 382 v 212, 488 v 387,
+  769 v 639 for undefended 300-900 / 900-1600 / 1600+. auto23-26 alone 0.12 [-0.04, 0.29], auto27-30 0.33 [0.11, 0.62]. This replaces the 0.33 above.
+- Whole code path on 88 matches (`board_replay.py`): d256x4 3.8 swaps a match, 60% the same card moved, 250 better / 14 worse in unseen worlds, elixir 2.5 -> 2.9, ~380 live HP a match (~9%, 3-16%);
+  d256x6 epoch 7: 3.4, 234 / 8, ~390. 18-22 ms typical, 131 ms worst.
+- `coin` plays each swap on the toss of a coin and logs both: the cleanest live test. ~600 HP SD of the damage in 10 s, ~100 HP expected a swap: about 560 swaps a side, ~300 matches. A check of
+  "does no harm" needs far fewer.

@@ -459,7 +459,6 @@ def finetune_init(st0: dict, a, vocab_list: list, meta: dict | None = None) -> d
 
 
 U_KEYS, U_SPARE, U_SIZES = ("tok", "mask", "unit_form", "cue"), 4, (32, 64)
-GPU_SHARE = 0.88              # of the card's memory: at the cap PyTorch gives spare blocks back and tries again; past the card Windows moves them to system memory
 
 
 def trim_units(b: dict) -> dict:
@@ -577,8 +576,8 @@ def main(argv=None) -> int:
     ap.add_argument("--state-every", type=int, default=0,
                     help="generalist trainer: write the full training state (state_gen_<tag>.pt in --out-dir) every N steps "
                          "and after every epoch; the same command started again continues from it (0 = off)")
-    ap.add_argument("--trim-units", action="store_true", help="generalist trainer: leave out unit places that are padding in the whole batch (much faster; "
-                         "dropout and --live-inputs then draw other random numbers)")
+    ap.add_argument("--trim-units", action="store_true", help="generalist trainer, NOT PROVEN on the GPU: leave out unit places that are padding in the whole batch (dropout and --live-inputs then draw "
+                         "other random numbers). d256x6 at 512 rows needs 9.7 GB either way; with changing widths the 12 GB card overflowed (2026-12-25)")
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-rows", type=int, default=100000)
@@ -643,8 +642,6 @@ def main(argv=None) -> int:
     a.out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     dev = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device)
-    if dev.type == "cuda":
-        torch.cuda.set_per_process_memory_fraction(GPU_SHARE)
     rng = np.random.default_rng(a.seed)
     tr_idx = np.where(arrs["split"] == 0)[0]
     if a.limit_rows and a.limit_rows < len(tr_idx):

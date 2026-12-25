@@ -31,12 +31,12 @@ fi
 if [ ! -f logs/gen2/final_gen_d256x6_s0.json ]; then
 echo "== train $(date)"
 $P -m pipeline.train_gen --data data/gen/gen2_ws80.npz --out-dir logs/gen2 --tag d256x6 --seed 0 --d 256 --layers 6 --d-c 64 \
-  --bs 512 --lr 3e-4 --epochs 12 --amp bf16 --grid floor --live-inputs --trim-units --state-every 1000 >> $L/train.log 2>&1 || die "training"
+  --bs 512 --lr 3e-4 --epochs 12 --amp bf16 --grid floor --live-inputs --state-every 1000 >> $L/train.log 2>&1 || die "training"
 fi
 if [ ! -f logs/gen2/final_gen_ft_xbow30_s0.json ]; then
 echo "== fine-tune $(date)"
 $P -m pipeline.train_gen --data data/gen/xbow30_2_ws80.npz --out-dir logs/gen2 --tag ft_xbow30 --seed 0 --bs 512 --lr 1e-4 --epochs 10 \
-  --patience 3 --amp bf16 --grid floor --live-inputs --finetune-from logs/gen2/gen_d256x6_s0.pt --trim-units --state-every 500 >> $L/ft.log 2>&1 || die "fine-tune"
+  --patience 3 --amp bf16 --grid floor --live-inputs --finetune-from logs/gen2/gen_d256x6_s0.pt --state-every 500 >> $L/ft.log 2>&1 || die "fine-tune"
 fi
 echo "== behaviour $(date)"
 $P -m pipeline.behaviour_tests --ckpt logs/gen2/gen_d256x6_s0.pt logs/gen2/gen_ft_xbow30_s0.pt --data data/gen/xbow30_2_ws80.npz \
